@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Server-side intake + Telegram-daemon silence watcher (Issues 5/10, P1 latency build 2026-12-01).
+
+The bots' NATS intake depends on a per-bot SSH ControlMaster that can
+die (server replacement, socket loss). When it dies the hook silently falls
+back to the A2A list, and nobody notices until messages go unanswered.
+The Telegram daemons (systemd services, one per bot) can go silent the
+same way: a hung getUpdates loop or a dead service leaves DMs unanswered
+with no error trail - the exact Issue 3/4/5 pattern, transposed from the
+old hook scheduler to the daemon. This watcher runs on the server
+every 5 minutes and alerts the overseer AND the affected bot when
+any intake looks silent:
+
+  NATS consumer signals (per bot):
+  - num_pending > 0 on the bot's consumer for >10 minutes (messages are
+    arriving for that bot but its consumer is not pulling them), or
+  - the bot's nats_fetch pending file is non-empty and older than 15 min
+    (messages were returned to the hook but never acked).
+  - NATS fallback marker: <bot>-nats-fallback.json exists with first_seen
+    >10 min ago (the intake script's NATS fetch keeps failing and it is
+    running on the A2A-list fallback). The marker is written by
+    a2a-intake-nats.sh / a2a-intake.sh on fetch failure and cleared on
+    the next successful NATS fetch.
+
+  Telegram daemon signals (per bot):
+  - <bots-dir>/<bot>/status.json last_poll_at older than 5 min
+    (the daemon long-polls every 30s; 5 min is 10 missed polls), or
+    last_poll_ok false, or the status file missing, or
+  - `systemctl is-active telegram-daemon@<svc>` is not active.
+
+Alerts go via signed A2A (task <signal>-<bot> to the overseer,
+<signal>-<bot>-self to the affected bot), throttled to one per bot per
+signal per 60 minutes. Alert text carries the gap data (pending message
+ids + ages, last poll age, service state, fallback count + last error)
+so the recipient can act without a second round of questions. State
+lives in the file named by INTAKE_SILENCE_STATE_FILE.
+Logs to stdout (systemd journal for intake-silence-watch.service).
+
+Repo copy: watchdog/intake-silence-watch.py (service + timer alongside
+it), run by intake-silence-watch.timer every 5 min.
+
+Configuration is by environment (see the config block below): NATS_URL,
+A2A_URL, BOTS_JSON, the A2A client/key/secret paths, and the base dirs
+for state, pending files and per-bot status files. No server address,
+bot list or filesystem path is hardcoded.
+
+Usage: intake-silence-watch.py [--dry-run]  (dry-run prints, sends nothing)
+"""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+
+import nats
+
+NATS_URL = os.environ.get("NATS_URL")  # required; no default
+STREAM = "fleet"
+# Bots to watch, as a JSON list of bot ids. Defaults to one example bot.
+try:
+    BOTS = json.loads(os.environ.get("BOTS_JSON") or '["example-bot"]')
+except Exception:
+    BOTS = ["example-bot"]
+STATE_FILE = os.environ.get(
+    "INTAKE_SILENCE_STATE_FILE", "intake-silence-watch.json")
+PENDING_DIR = os.environ.get(
+    "INTAKE_SILENCE_PENDING_DIR", "intake-silence-state")
+PENDING_STALE_SECONDS = 15 * 60
+NUM_PENDING_STALE_SECONDS = 10 * 60
+FALLBACK_STALE_SECONDS = 10 * 60
+DAEMON_POLL_STALE_SECONDS = 5 * 60
+ALERT_COOLDOWN_SECONDS = 60 * 60
+CLIENT = os.environ.get("A2A_CLIENT")  # required; no default
+KEY_FILE = os.environ.get("A2A_KEY_FILE")  # required; no default
+SECRET_FILE = os.environ.get("A2A_SECRET_FILE")  # required; no default
+A2A_URL = os.environ.get("A2A_URL")  # required; no default
+OVERSEER_ID = os.environ.get("OVERSEER_ID", "overseer")
+SENDER_ID = os.environ.get("A2A_SENDER_ID", "intake-silence-watch")
+
+# Telegram daemon per bot: (systemd service, status.json path).
+# Status files live under BOTS_STATUS_DIR/<bot>/status.json.
+BOTS_STATUS_DIR = os.environ.get("BOTS_STATUS_DIR", "bots")
+DAEMONS = {
+    bot: ("telegram-daemon@%s" % bot,
+          os.path.join(BOTS_STATUS_DIR, bot, "status.json"))
+    for bot in BOTS
+}
+
+
+def log(*args):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}]", *args, flush=True)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, STATE_FILE)
+
+
+def send_alert(bot, signal, reason, dry_run):
+    """Alert the overseer and the affected bot itself.
+
+    The overseer gets task <signal>-<bot>; the bot gets <signal>-<bot>-self
+    (distinct task ids: tasks.json is keyed by id, so the two sends
+    must not share one). Both carry the same gap data.
+    """
+    if not dry_run and not (CLIENT and KEY_FILE and SECRET_FILE and A2A_URL):
+        log("A2A client/key/secret/url not configured; cannot send alert")
+        return False
+    tasks = [
+        (OVERSEER_ID, f"{signal}-{bot}",
+         f"[intake-silence-watch, automated] Overseer - the watcher "
+         f"thinks {bot}'s intake has gone silent: {reason}. Please check "
+         f"it and reply here when it is fixed or if this alert is wrong."),
+        (bot, f"{signal}-{bot}-self",
+         f"[intake-silence-watch, automated] {bot} - the watcher "
+         f"thinks YOUR intake has gone silent: {reason}. Please check it "
+         f"from your side and reply here when it is fixed or if this "
+         f"alert is wrong."),
+    ]
+    ok_all = True
+    for to, task_id, question in tasks:
+        if dry_run:
+            log(f"DRY-RUN would alert {to} about {bot} ({signal}): {reason}")
+            continue
+        cmd = [
+            "python3", CLIENT, "--url", A2A_URL, "--key-file", KEY_FILE,
+            "send", "--from", SENDER_ID, "--to", to, "--type", "request",
+            "--task", task_id, "--payload", json.dumps({"question": question}),
+            "--secret-file", SECRET_FILE,
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            out = res.stdout.strip()
+            ok = res.returncode == 0 and '"result"' in out
+            log(f"alert {to} about {bot} ({signal}): rc={res.returncode} ok={ok}")
+            if not ok:
+                log(f"  alert output: {(out + res.stderr)[:300]}")
+            ok_all = ok_all and ok
+        except Exception as exc:
+            log(f"alert {to} about {bot} ({signal}) failed: {exc}")
+            ok_all = False
+    return ok_all
+
+
+def check_daemon(bot, now):
+    """Telegram-daemon silence for one bot. Returns a list of reasons."""
+    svc, status_path = DAEMONS[bot]
+    reasons = []
+    try:
+        with open(status_path) as fh:
+            status = json.load(fh)
+    except Exception as exc:
+        reasons.append(f"daemon status file {status_path} unreadable: {exc}")
+        status = {}
+    if status:
+        last_poll = status.get("last_poll_at") or 0
+        age = now - last_poll
+        if age > DAEMON_POLL_STALE_SECONDS:
+            reasons.append(
+                f"telegram daemon last_poll_at is {int(age)}s old "
+                f"(>{DAEMON_POLL_STALE_SECONDS // 60} min; polls every 30s)")
+        if status.get("last_poll_ok") is False:
+            reasons.append("telegram daemon last_poll_ok is false")
+        pending = status.get("pending_updates")
+        if isinstance(pending, int) and pending > 0:
+            reasons.append(
+                f"telegram daemon reports pending_updates={pending}")
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "--quiet", svc], timeout=10)
+        active = proc.returncode == 0
+    except Exception as exc:
+        active = False
+        reasons.append(f"systemctl is-active {svc} failed: {exc}")
+    if not active:
+        reasons.append(f"service {svc} is not active")
+    return reasons
+
+
+def check_fallback_marker(bot, now):
+    """NATS-fallback marker for one bot. Returns (reason or None, watching)."""
+    path = os.path.join(PENDING_DIR, f"{bot}-nats-fallback.json")
+    try:
+        with open(path) as fh:
+            marker = json.load(fh)
+    except Exception:
+        return None, False
+    if not isinstance(marker, dict):
+        return None, False
+    first_seen = marker.get("first_seen") or 0
+    age = now - first_seen
+    count = marker.get("count", 1)
+    err = (marker.get("error") or "nats-fetch-failed")[:200]
+    if age > FALLBACK_STALE_SECONDS:
+        return (
+            f"NATS fetch failing for {int(age)}s ({count} failures, "
+            f"last: {err}); intake is on the A2A-list fallback",
+            True)
+    return None, True
+
+
+async def main():
+    dry_run = "--dry-run" in sys.argv
+    now = time.time()
+    state = load_state()
+    if not NATS_URL:
+        log("NATS_URL is not set; cannot connect")
+        return 2
+    try:
+        nc = await nats.connect(NATS_URL, connect_timeout=10)
+    except Exception as exc:
+        log(f"NATS connect fail: {exc}")
+        return 2
+    js = nc.jetstream()
+    for bot in BOTS:
+        entry = state.get(bot, {})
+        # Migrate the pre-P1 single cooldown: it guarded the NATS signal.
+        if "last_alert_nats" not in entry and entry.get("last_alert"):
+            entry["last_alert_nats"] = entry["last_alert"]
+
+        def alert_if_due(signal, reasons):
+            if not reasons:
+                return
+            key = f"last_alert_{signal}"
+            last_alert = entry.get(key, 0)
+            text = "; ".join(reasons)
+            if now - last_alert > ALERT_COOLDOWN_SECONDS:
+                if send_alert(bot, signal, text, dry_run):
+                    # A dry run must never arm the cooldown: nothing was
+                    # sent, so a real alert an hour later must still fire.
+                    if not dry_run:
+                        entry[key] = now
+            else:
+                log(f"{bot} ({signal}): silent ({text}) - alert cooldown")
+
+        # ---- NATS consumer signals (unchanged from the Dec 1 version) ----
+        nats_reasons = []
+        try:
+            info = await js.consumer_info(STREAM, f"{bot}-intake")
+            num_pending = info.num_pending
+            ack_pending = info.num_ack_pending
+        except Exception as exc:
+            # Missing consumer is itself a silence signal (intake never
+            # flipped, or the consumer was deleted) - do NOT skip the
+            # pending-file check below.
+            nats_reasons.append(f"consumer {bot}-intake missing: {exc}")
+            num_pending = 0
+            ack_pending = 0
+        # Sustained num_pending: messages waiting, consumer not pulling.
+        if num_pending > 0:
+            first = entry.get("pending_since")
+            if first is None:
+                entry["pending_since"] = now
+                log(f"{bot}: num_pending={num_pending} (first seen, watching)")
+            elif now - first > NUM_PENDING_STALE_SECONDS:
+                nats_reasons.append(
+                    f"consumer {bot}-intake has num_pending={num_pending} "
+                    f"for {int(now - first)}s (messages arriving but not "
+                    f"being pulled) and ack_pending={ack_pending}")
+        else:
+            entry.pop("pending_since", None)
+        # Stale pending file: returned but never acked. The file is
+        # rewritten every tick, so its mtime is always fresh - track the
+        # first-seen time of each pending id in our own state instead.
+        pending_path = os.path.join(PENDING_DIR, f"{bot}-pending.json")
+        try:
+            pending = json.load(open(pending_path))
+        except Exception:
+            pending = []
+        seen_pending = entry.get("pending_ids", {})
+        current_ids = set()
+        if isinstance(pending, list):
+            for item in pending:
+                pid = item.get("id") if isinstance(item, dict) else None
+                if pid:
+                    current_ids.add(pid)
+                    if pid not in seen_pending:
+                        seen_pending[pid] = now
+        # Drop ids that are gone from the file.
+        seen_pending = {pid: ts for pid, ts in seen_pending.items()
+                        if pid in current_ids}
+        entry["pending_ids"] = seen_pending
+        stale_ids = [pid for pid, ts in seen_pending.items()
+                     if now - ts > PENDING_STALE_SECONDS]
+        if stale_ids:
+            ages = ", ".join(
+                f"{pid} ({int(now - seen_pending[pid])}s)"
+                for pid in stale_ids[:3])
+            nats_reasons.append(
+                f"pending file {pending_path} still holds {len(stale_ids)} "
+                f"entr(ies) after {PENDING_STALE_SECONDS // 60}+ min: {ages}")
+        alert_if_due("nats-intake-silence", nats_reasons)
+
+        # ---- NATS fallback marker (P1, 2026-12-01) ----
+        fb_reason, fb_watching = check_fallback_marker(bot, now)
+        if fb_watching and fb_reason is None:
+            log(f"{bot}: NATS fallback marker present, watching")
+        alert_if_due("nats-fallback",
+                     [fb_reason] if fb_reason else [])
+
+        # ---- Telegram daemon silence (P1, 2026-12-01) ----
+        daemon_reasons = check_daemon(bot, now)
+        alert_if_due("telegram-daemon-silence", daemon_reasons)
+
+        state[bot] = entry
+    save_state(state)
+    await nc.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

@@ -1,0 +1,12 @@
+# Chrome profile / login (never commit)
+.muse-profile/
+*.har
+# Node
+node_modules/
+# Tokens / secrets (never commit)
+*.env
+token.env
+*.key
+*.pem
+# OS
+.DS_Store

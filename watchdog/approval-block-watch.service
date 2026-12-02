@@ -1,0 +1,8 @@
+[Unit]
+Description=Approval-block watchdog: notify the owner when a bot Muse approval blocks replies
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/approval-block-watch/approval-block-watch.py
+User=watchdog

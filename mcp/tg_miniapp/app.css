@@ -1,0 +1,1592 @@
+/* ==========================================================================
+   Mini App — premium dark restyle
+   --------------------------------------------------------------------------
+   Fixed dark identity. Telegram theme variables are consulted ONLY for the
+   accent / button colour (with dark fallbacks), so the app stays dark even
+   when the host Telegram theme is light. Surfaces, text and borders below
+   are deliberate, not inherited from the Telegram theme.
+   No images, no webfonts, no heavy assets — system stack only.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- Surfaces (cool near-black, layered by elevation) --- */
+  --bg:          #0b0d10;  /* app background            */
+  --bg-elev:     #10141a;  /* header / composer, blurred */
+  --surface:     #151a21;  /* cards, thread rows, bubbles */
+  --surface-2:   #1b212b;  /* inputs, hover, inset panels */
+  --surface-3:   #222a36;  /* pressed / active surface   */
+
+  /* --- Text --- */
+  --fg:          #edeff3;  /* primary text   */
+  --fg-2:        #c3c9d4;  /* secondary text */
+  --hint:        #8b93a1;  /* tertiary / placeholder / meta */
+  --subtitle:    var(--hint);
+
+  /* --- Lines & borders --- */
+  --line:        rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --separator:   var(--line);
+
+  /* --- Accent (restrained single blue; Telegram button colour wins
+         when present, so the app still feels native to the bot) --- */
+  --accent:      var(--tg-theme-accent-text-color,
+                  var(--tg-theme-button-color, #6e8bff));
+  --accent-text: #9db4ff;
+  --btn:         var(--tg-theme-button-color, #4a7dff);
+  --btn-fg:      var(--tg-theme-button-text-color, #ffffff);
+  --link:        var(--accent-text);
+
+  /* --- Status --- */
+  --ok:          #3ecf82;
+  --warn:        #e8b44a;
+  --bad:         #ff6b6b;
+  --destructive: var(--tg-theme-destructive-text-color, #ff6b6b);
+
+  /* --- Back-compat aliases (original token names, same meanings) --- */
+  --card:        var(--surface-2);
+  --section:     var(--surface);
+  --header-bg:   var(--bg-elev);
+
+  /* --- Spacing scale (4px base) --- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-12: 48px;
+
+  /* --- Radii --- */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-pill: 999px;
+
+  /* --- Type scale --- */
+  --fs-caption: 11px;
+  --fs-meta:    12px;
+  --fs-small:   13px;
+  --fs-body:    15px;
+  --fs-input:   16px;  /* 16px+ on inputs prevents iOS zoom */
+  --fs-title:   17px;
+  --fs-h2:      20px;
+
+  /* --- Shadows (soft, single light source) --- */
+  --shadow-sm:  0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md:  0 8px 24px rgba(0, 0, 0, 0.35);
+  --shadow-lg:  0 16px 48px rgba(0, 0, 0, 0.45);
+
+  /* --- Motion --- */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-fast: 120ms;
+  --dur-med:  200ms;
+
+  /* --- Round A: keyboard inset (app.js writes this from
+         visualViewport; 0 when no keyboard is open) --- */
+  --kb-height: 0px;
+}
+
+/* --- Base --------------------------------------------------------------- */
+
+* { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+html, body { margin: 0; height: 100%; overscroll-behavior: none; }
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, Helvetica, Arial, sans-serif;
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  max-width: 640px;
+  margin: 0 auto;
+  /* Round A: safe-area insets on every side — the notch / home
+     indicator must never cover content, and landscape side notches
+     must not clip the edges. */
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  /* Round 2 (Nov 30): the app is exactly one viewport tall and the
+     document never scrolls — #messages is the scroll container. Before
+     this, body grew with content, the WINDOW scrolled, and every
+     scrollTop/scrollHeight read and write in app.js targeted #messages,
+     a non-scrolling element, so scroll-to-bottom, the prepend
+     compensation, and isNearBottom() were all dead code (scrollTop
+     clamped to 0, isNearBottom always true). That is the root cause of
+     the Nov 30 08:11 report: opens landed at the oldest message and
+     every background prepend yanked the view up. */
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  /* Round A: no double-tap zoom delay, no pull-to-refresh chaining —
+     this is an app, not a web page. (Telegram's disableVerticalSwipes
+     covers the swipe-down-close gesture; this covers the browser's.) */
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0; border: 0;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* --- Header ------------------------------------------------------------- */
+
+#app-header {
+  position: sticky;
+  top: 0;
+  background: color-mix(in srgb, var(--header-bg) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+  /* Round A: the top safe-area inset (notch / Dynamic Island / status
+     bar) is part of the header padding, so the title never sits under
+     the sensor housing. */
+  padding: calc(var(--sp-3) + env(safe-area-inset-top)) max(var(--sp-4), env(safe-area-inset-right)) var(--sp-3) max(var(--sp-4), env(safe-area-inset-left));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  z-index: 10;
+}
+
+#app-header h1 {
+  font-size: var(--fs-title);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0;
+  line-height: 1.25;
+}
+
+#app-header .sub,
+.sub {
+  font-size: var(--fs-meta);
+  color: var(--subtitle);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+/* Round 2: visible build stamp — which bundle is actually running on
+   the phone. app.js overwrites the text from MINIAPP_BUILD at load;
+   the static text here is the fallback if app.js fails to load. */
+.build-stamp {
+  display: block;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--hint);
+  margin-top: 2px;
+}
+
+.hdr-btns {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+/* Header buttons are quiet ghost pills; the count badge carries the signal.
+   Round A: 44px minimum — the old 36px buttons were below the 44pt
+   native tap-target floor. */
+.hdr-btns button {
+  min-height: 44px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-small);
+  border-radius: var(--r-pill);
+}
+
+/* --- Views & section titles --------------------------------------------- */
+
+.view { padding: var(--sp-3) var(--sp-4) var(--sp-4); min-height: 0; }
+
+/* Round 2: views fill the flex column; list views scroll as a whole,
+   the chat view pins its tools/composer and lets #messages scroll. */
+#view-threads,
+#view-approvals,
+#view-secure { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+#view-chat { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+/* Round A: views fade+rise in on switch (re-triggered by showView).
+   prefers-reduced-motion kills it globally, see the bottom of the file. */
+.view-enter { animation: view-enter var(--dur-med) var(--ease-out) both; }
+
+@keyframes view-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.view h2 {
+  font-size: var(--fs-h2);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  margin: var(--sp-2) 0 var(--sp-4);
+}
+
+/* --- Buttons ------------------------------------------------------------ */
+
+button {
+  min-height: 44px;
+  border-radius: var(--r-md);
+  font-size: var(--fs-body);
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition:
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+button:active { transform: scale(0.97); opacity: 0.9; }
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+  transform: none;
+}
+
+button:focus-visible,
+textarea:focus-visible,
+input:focus-visible,
+.msg:focus-visible,
+.thread:focus-visible,
+.secure-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Primary action (Send, Approve, Retry, Submit). */
+#btn-send,
+.btn-approve,
+#btn-retry,
+#btn-secure-submit {
+  background: var(--btn);
+  color: var(--btn-fg);
+  border: none;
+  padding: 0 var(--sp-4);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Quiet secondary action. */
+#btn-attach,
+.ghost,
+#btn-voice {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  color: var(--link);
+}
+
+.wide { width: 100%; }
+
+/* --- Thread list -------------------------------------------------------- */
+
+#thread-search {
+  width: 100%;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg);
+  padding: var(--sp-3) var(--sp-4);
+  font: inherit;
+  font-size: var(--fs-input);
+  margin-bottom: var(--sp-3);
+  min-height: 44px;
+  /* Round B: stop iOS from restyling search fields (its own rounded
+     field + cancel button) over the pill treatment. */
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+#thread-search::placeholder { color: var(--hint); opacity: 1; }
+
+#thread-search:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* Round 3 (Nov 30): threads list is a Muse-like list, not a stack of
+   cards — borderless rows, hairline separators, avatar + two lines
+   (title + time / preview). The row itself is the tap target; there is
+   no separate Open button any more. Preview / time / unread render
+   only when the data exists (see threadPreviewOf in app.js) — nothing
+   is faked, so a row with no data yet is a clean one-liner, not a
+   placeholder. */
+
+#thread-list {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Visible section heading for the chats list (was visually-hidden). */
+.view-heading {
+  font-size: var(--fs-h2);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  margin: var(--sp-2) 0 var(--sp-3);
+}
+
+.thread {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  width: 100%;
+  text-align: left;
+  padding: var(--sp-3);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--r-md);
+  margin-bottom: 2px;
+  min-height: 64px;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.thread:last-child { border-bottom-color: transparent; }
+
+.thread:active { transform: scale(0.99); opacity: 0.96; }
+
+/* Avatar: title initial in a soft accent disc. */
+.t-avatar {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+  color: var(--accent-text);
+  font-size: var(--fs-body);
+  font-weight: 700;
+  margin-top: 1px;
+  user-select: none;
+}
+
+.t-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.t-top {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* Title flexes and truncates; time, unread pill and Open pill never
+   shrink or wrap into the title. */
+.thread .t-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.t-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: var(--fs-meta);
+  color: var(--hint);
+}
+
+/* Unread count pill (renders only when the backend reports unread). */
+.t-unread {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--btn);
+  color: var(--btn-fg);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* Unread rows read heavier: preview in secondary text, semibold. */
+.thread-has-unread .t-preview-text {
+  color: var(--fg-2);
+  font-weight: 600;
+}
+
+.t-preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  color: var(--hint);
+}
+
+.t-preview-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* OPEN indicator (Round 3): unmistakable at a glance — a 3px accent bar
+   on the left edge + tinted background + an "Open" pill. Deliberately
+   distinct from the LIVE signal below: live = browser activity in that
+   thread, open = the thread on screen right now. A thread can be both. */
+.thread-open {
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.thread-open::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.thread-open .t-title { font-weight: 700; }
+
+.thread-open .t-avatar {
+  background: color-mix(in srgb, var(--accent) 26%, var(--surface-2));
+}
+
+.t-open-pill {
+  display: none;
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: var(--r-pill);
+  padding: 2px 8px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.thread-open .t-open-pill { display: inline-flex; }
+
+/* LIVE label: pulsing dot + "Live now" in the preview line. The old
+   .thread-live border + tint is gone on purpose — that styling now
+   belongs to the open indicator, so the two signals can't be confused. */
+.t-live {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.t-live-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  animation: live-pulse 2s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50%      { box-shadow: 0 0 0 5px transparent; }
+}
+
+/* --- Chat view ---------------------------------------------------------- */
+
+#chat-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+
+#chat-tools button {
+  min-height: 44px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-small);
+  border-radius: var(--r-pill);
+}
+
+/* Round A: search inside the open chat — same pill treatment as the
+   thread search, sized to share the tools row with the buttons. */
+#chat-search {
+  flex: 1 1 140px;
+  min-width: 0;
+  min-height: 44px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg);
+  padding: var(--sp-2) var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-small);
+  /* Round B: same iOS search-field reset as #thread-search. */
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+#chat-search::placeholder { color: var(--hint); opacity: 1; }
+
+#chat-search:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.chat-search-count {
+  flex: 0 0 auto;
+  font-size: var(--fs-meta);
+  color: var(--hint);
+  white-space: nowrap;
+}
+
+#media-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  padding: var(--sp-3);
+  margin-bottom: var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  align-items: flex-start;
+}
+
+#media-panel .link-btn { text-align: left; }
+
+/* Round B (screenshot bug 1): belt-and-braces — if an empty state ever
+   renders inside the media panel again, it must stay compact. The
+   .empty card's 48px margins + 32px padding are what blew the panel up
+   to a 246px empty box; inside a panel it gets none of that. */
+#media-panel .empty { margin: var(--sp-2) 0; padding: var(--sp-3); }
+
+#messages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 12px;
+  /* Round 2 — THE root-cause fix: #messages is the scroll container.
+     flex:1 + min-height:0 lets it fill the chat view between the tools
+     and the composer; overflow-y:auto makes scrollTop/scrollHeight real,
+     which is what every scroll helper in app.js assumes. overflow-anchor:
+     none disables the browser's own scroll anchoring so loadChat's manual
+     prepend compensation is the only adjustment (otherwise a prepend
+     would shift the view twice). overscroll-behavior: contain keeps a
+     scroll fling inside the list instead of chaining to the page. */
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+#messages > :first-child:not(.empty):not(.chat-error) { margin-top: auto; }
+
+/* Round B (screenshot bug 2): a short conversation bottom-anchors like
+   Telegram / iMessage — the bubbles sit just above the composer instead
+   of floating at the top with a void below them. The auto margin on the
+   first child absorbs the free space only while the content is shorter
+   than the box; once it overflows the margin collapses to 0 and normal
+   top-down scrolling takes over, so Load older / scroll-to-bottom are
+   unaffected. */
+
+/* Round B: the empty-chat card centres itself vertically instead of
+   hugging the top of a mostly-blank list. */
+#messages > .empty { margin-top: auto; margin-bottom: auto; }
+
+/* iMessage-style grouping: consecutive bubbles from the same side sit
+   tighter together, like one run of messages. */
+.msg.user + .msg.user,
+.msg.assistant + .msg.assistant {
+  margin-top: -2px;
+}
+
+.msg-switch {
+  animation: msg-switch-reveal var(--dur-med) var(--ease-out) both;
+}
+
+/* iMessage-style bubbles: fully rounded except the tail corner on the
+   sender's side (bottom-right for the user, bottom-left for the bot).
+   The long-press menu replaces text selection gestures, so the native
+   iOS callout is suppressed on bubbles. */
+.msg {
+  max-width: 88%;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--fs-body);
+  line-height: 1.55;
+  box-shadow: var(--shadow-sm);
+  -webkit-touch-callout: none;
+  /* Round A: vertical scrolling stays native; horizontal flicks are
+     delivered to JS for swipe-to-reply instead of being swallowed. */
+  touch-action: pan-y;
+}
+
+.msg.user {
+  align-self: flex-end;
+  background: var(--btn);
+  color: var(--btn-fg);
+  border-bottom-right-radius: 4px;
+}
+
+.msg.assistant {
+  align-self: flex-start;
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-bottom-left-radius: 4px;
+}
+
+/* The per-bubble "You" / bot-name label is gone in the iMessage layout —
+   the header already names the bot. The label survives in the DOM and is
+   shown only on the typing bubble ("Bot is typing"). */
+.msg .role {
+  display: none;
+  font-size: var(--fs-caption);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--hint);
+  margin-bottom: var(--sp-1);
+}
+
+.msg.typing .role {
+  display: block;
+  /* Fix round 2: the label must read at a glance in a phone screenshot —
+     12px in the bright accent-text, not 11px dim hint grey. */
+  font-size: 12px;
+  color: var(--accent-text);
+  letter-spacing: 0.04em;
+}
+
+.msg.user .role { color: var(--btn-fg); opacity: 0.75; }
+
+.msg-text { overflow-wrap: break-word; }
+
+.msg .media-link {
+  display: flex;
+  align-items: center;
+  /* Round A: a media row is a full 44px tap target. */
+  min-height: 44px;
+  font-size: var(--fs-small);
+  color: var(--link);
+  margin-top: 6px;
+}
+
+.msg.user .media-link { color: var(--btn-fg); opacity: 0.9; }
+
+.msg-status {
+  font-size: var(--fs-meta);
+  opacity: 0.75;
+  margin-top: var(--sp-1);
+}
+
+/* Compact iMessage-style timestamp: time only ("2:41 PM"), full date on
+   the title attribute. Aligned to the bubble's side. */
+.msg-ts {
+  font-size: var(--fs-caption);
+  color: var(--subtitle);
+  margin-top: 2px;
+}
+
+.msg.user .msg-ts { text-align: right; color: rgba(255, 255, 255, 0.85); }
+
+.msg.assistant .msg-ts { text-align: left; }
+
+/* Streaming reply: tinted surface, accent edge. Fix round 2: a streaming
+   bubble is only created once the first real content chunk arrives, so it
+   always has real content — but belt-and-braces minimums plus a visible
+   label mean it can never collapse to a tiny empty sliver again even if
+   some other path creates one early. */
+.msg.streaming {
+  border-left: 3px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  min-width: 180px;
+  min-height: 64px;
+}
+
+.msg.streaming .role {
+  display: block;
+}
+
+/* Typing indicator: three bouncing dots in an assistant-side bubble.
+   Fix round 2: minimums sized to the full "EXAMPLE BOT IS TYPING" label
+   (longest name, "EXAMPLE BOT IS TYPING", is ~150px of text + 32px
+   padding), so the bubble can never shrink to a sliver. */
+.msg.typing {
+  min-width: 184px;
+  min-height: 64px;
+}
+
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 2px 4px;
+}
+
+.typing-dots span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  /* Fix round 2: bright accent-text, not dim hint grey — the old 7px
+     hint dots spent most of each bounce at opacity 0.4, i.e. ~1.6:1
+     against the bubble, effectively invisible in a still screenshot. */
+  background: var(--accent-text);
+  animation: typing-bounce 1.2s ease-in-out infinite;
+}
+
+.typing-dots span:nth-child(2) { animation-delay: 0.15s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.3s; }
+
+@keyframes typing-bounce {
+  /* Fix round 2: floor opacity 0.75, not 0.4 — every dot stays clearly
+     visible at every point in the cycle, including a frozen screenshot. */
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.75; }
+  30%           { transform: translateY(-5px); opacity: 1; }
+}
+
+/* Round A: day separators — centred date pills between message days. */
+.date-sep {
+  align-self: center;
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--hint);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  padding: 4px 12px;
+  margin: 6px 0;
+  white-space: nowrap;
+}
+
+/* Round A: loading skeleton — three shimmering placeholder bubbles
+   while the first page fetches, so the chat never opens blank. */
+.msg-skeleton {
+  min-width: 180px;
+  min-height: 64px;
+}
+
+.msg-skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-shimmer {
+  0%, 100% { opacity: 0.55; }
+  50%      { opacity: 1; }
+}
+
+/* Round A: retryable inline error inside the chat (fetch failed). */
+.chat-error {
+  align-self: stretch;
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: var(--r-lg);
+  padding: var(--sp-4);
+  margin: var(--sp-3) 0;
+}
+
+.chat-error-text {
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.55;
+  margin-bottom: var(--sp-3);
+}
+
+.chat-error button { min-height: 44px; }
+.status {
+  font-size: var(--fs-small);
+  color: var(--fg-2);
+  text-align: center;
+  padding: var(--sp-2) var(--sp-3);
+  margin: var(--sp-2) auto 0;
+  max-width: max-content;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  cursor: default;
+}
+
+.status:empty { display: none; }
+
+/* Round B: the "Connection lost — tap here to retry" pill is a control,
+   not a label — it gets the accent border + text and a pointer cursor
+   so it reads as tappable. (JS adds .retryable when it wires onclick.) */
+.status.retryable {
+  cursor: pointer;
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+/* --- Message actions & media -------------------------------------------- */
+
+/* Round B: the failed-send Retry button had no styles at all — it
+   rendered as bare white text inside the blue bubble, with no affordance
+   and a 44px-tall hit area that pushed the bubble taller. Now a pill
+   that reads as a button on the blue user bubble. */
+.retry-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--btn-fg);
+  font-size: var(--fs-small);
+  font-weight: 700;
+}
+
+.listen-btn {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  color: var(--link);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  /* Round A: 44px tap target (was 32px). */
+  min-height: 44px;
+  padding: 4px var(--sp-3);
+  margin-top: 6px;
+  margin-right: 6px;
+  border-radius: var(--r-sm);
+}
+
+.msg.user .listen-btn {
+  border-color: rgba(255, 255, 255, 0.35);
+  color: var(--btn-fg);
+}
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: var(--link);
+  /* Round A: inline text links keep their look but gain a 44px hit
+     area via padding that overlaps the line box (negative margins). */
+  padding: 12px 2px;
+  margin: -10px 0;
+  min-height: 44px;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+audio.audio-player {
+  width: 100%;
+  margin-top: 6px;
+  max-height: 54px;
+}
+
+/* --- Long-press context menu & reactions (Bug 2/3 fix round) ------------ */
+
+/* Small emoji chip under a reacted-to bubble. */
+.msg-reaction {
+  align-self: flex-start;
+  font-size: 16px;
+  line-height: 1;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  padding: 3px 9px;
+  margin-top: 2px;
+}
+
+.msg.user .msg-reaction { align-self: flex-end; }
+
+/* Floating menu opened by long-press / right-click on a bubble. Positioned
+   fixed by JS and clamped to the viewport. */
+.msg-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 200px;
+  max-width: 260px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+}
+
+.msg-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--fg);
+  /* Round A: 44px menu rows (was 40px). */
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: var(--fs-body);
+  font-weight: 500;
+}
+
+.msg-menu button:hover { background: var(--surface-3); }
+
+.msg-menu button:disabled { opacity: 0.45; }
+
+.msg-menu-reactions {
+  display: flex;
+  gap: 4px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+
+.msg-menu .msg-menu-reactions button {
+  flex: 1;
+  text-align: center;
+  font-size: 20px;
+  padding: 4px 0;
+  min-height: 44px;
+}
+
+.msg-menu .msg-menu-reactions button.active {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.msg-menu .msg-menu-close { color: var(--hint); }
+
+.media-audio {
+  display: block;
+  margin-top: 6px;
+}
+
+/* Muted inline note (e.g. a media file that could not be downloaded). */
+.muted { color: var(--hint); font-size: var(--fs-small); }
+
+/* --- Empty states ------------------------------------------------------- */
+
+.empty {
+  text-align: center;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.55;
+  max-width: 340px;
+  margin: var(--sp-12) auto;
+  padding: var(--sp-6) var(--sp-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+/* --- Approvals ---------------------------------------------------------- */
+
+.approval-card,
+.secure-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  padding: var(--sp-4);
+  margin-bottom: var(--sp-3);
+  box-shadow: var(--shadow-sm);
+  /* Round 3: cards lift their border slightly on hover so the list
+     feels responsive without moving. */
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.approval-card:hover,
+.secure-card:hover { border-color: var(--line-strong); }
+
+.approval-card {
+  border-left: 3px solid var(--warn);
+}
+
+.approval-card.done {
+  opacity: 0.65;
+  border-left-color: var(--ok);
+}
+
+.approval-card .sub { margin-bottom: var(--sp-2); }
+
+/* The exact text being approved, in an inset mono panel so it reads as
+   a quote of the request, not as app chrome. */
+.approval-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+  font-size: 14px;
+  line-height: 1.5;
+  margin: var(--sp-2) 0;
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  color: var(--fg-2);
+}
+
+/* Title = what is being asked; body below is the full Muse text. */
+.approval-title {
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  margin: var(--sp-2) 0;
+  color: var(--fg);
+}
+
+.approval-details-toggle {
+  background: transparent;
+  border: 0;
+  color: var(--accent-text);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  padding: 4px 0;
+  margin: 0 0 var(--sp-2);
+  min-height: 32px;
+  cursor: pointer;
+}
+
+.approval-details-note {
+  font-size: var(--fs-small);
+  color: var(--hint);
+  margin: 0 0 var(--sp-2);
+}
+
+.approval-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+
+.approval-btns button { min-height: 44px; flex: 1 1 auto; }
+
+/* "Always approve" is a real commitment — outline accent, not a fill. */
+.btn-always {
+  background: transparent;
+  border: 1px solid var(--btn);
+  color: var(--accent-text);
+}
+
+.btn-deny {
+  background: transparent;
+  border: 1px solid var(--destructive);
+  color: var(--destructive);
+}
+
+.approval-result {
+  font-size: var(--fs-small);
+  font-weight: 600;
+  margin-top: var(--sp-3);
+}
+
+.approval-result.good { color: var(--ok); }
+.approval-result.warn { color: var(--warn); }
+.approval-result.bad  { color: var(--destructive); }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--btn);
+  color: var(--btn-fg);
+  font-size: var(--fs-caption);
+  font-weight: 700;
+  margin-left: 6px;
+}
+
+/* --- Secure credentials ------------------------------------------------- */
+
+.secure-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  margin-bottom: var(--sp-2);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition:
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.secure-row:active { transform: scale(0.99); opacity: 0.96; }
+
+/* First line (bot name) reads as a title, the rest as meta. */
+.secure-row > div:first-child { font-weight: 600; font-size: var(--fs-body); }
+.secure-row > div + div { font-size: var(--fs-small); color: var(--fg-2); margin-top: 2px; }
+.secure-row > div:last-child { color: var(--hint); font-size: var(--fs-meta); }
+
+#secure-form {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  padding: var(--sp-4);
+  margin-top: var(--sp-3);
+  box-shadow: var(--shadow-sm);
+}
+
+#secure-form-title { margin-bottom: var(--sp-3); }
+
+.secure-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-3);
+}
+
+.secure-form-row label {
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--fg-2);
+}
+
+.secure-form-row input {
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg);
+  padding: var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-input);
+  min-height: 44px;
+}
+
+.secure-form-row input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.secure-form-row .ghost { margin-top: var(--sp-2); }
+
+/* --- Composer ----------------------------------------------------------- */
+
+#composer {
+  position: sticky;
+  bottom: 0;
+  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-top: 1px solid var(--line);
+  /* Round A: the bottom padding grows by --kb-height (written by
+     app.js from visualViewport) so the input row rides above the
+     keyboard on iOS, where the layout viewport does not shrink. The
+     transition matches the keyboard's own animation. */
+  padding: var(--sp-3) var(--sp-3) calc(var(--sp-3) + env(safe-area-inset-bottom) + var(--kb-height, 0px));
+  transition: padding-bottom var(--dur-med) var(--ease-out);
+}
+
+.composer-row {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: flex-end;
+}
+
+/* Round 3: composer input is a soft pill; Send is a circular arrow
+   button, Muse-style. Voice / Attach stay labelled pills. */
+#prompt-input {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  max-height: 120px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg);
+  padding: var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-input);
+  line-height: 1.4;
+}
+
+#prompt-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+#prompt-input::placeholder { color: var(--hint); opacity: 1; }
+
+#btn-send {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#btn-voice,
+#btn-attach { flex: 0 0 auto; padding: 0 var(--sp-3); border-radius: var(--r-pill); }
+
+/* Voice button when the mic is not available in this WebView. */
+#btn-voice.unavailable {
+  opacity: 0.45;
+  cursor: default;
+}
+
+#btn-voice.recording {
+  outline: 2px solid var(--destructive);
+  outline-offset: 2px;
+  color: var(--destructive);
+  border-color: var(--destructive);
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, 0.35); }
+  50%      { box-shadow: 0 0 0 6px transparent; }
+}
+
+.voice-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--destructive) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--destructive) 35%, transparent);
+  color: var(--fg);
+  margin-bottom: var(--sp-2);
+}
+
+.voice-status button { min-height: 44px; padding: 0 var(--sp-3); font-size: var(--fs-small); }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--sp-3);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  font-size: var(--fs-small);
+  color: var(--fg-2);
+  margin-bottom: var(--sp-2);
+  max-width: 100%;
+}
+
+.chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip button {
+  /* Round A: the dismiss × keeps its small look but takes a 44px hit
+     area — the negative margins keep the chip itself compact. */
+  min-height: 44px;
+  min-width: 44px;
+  margin: -12px -10px -12px 2px;
+  border: none;
+  background: transparent;
+  color: var(--hint);
+  padding: 0;
+  font-size: var(--fs-input);
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.hint {
+  font-size: var(--fs-meta);
+  color: var(--subtitle);
+  line-height: 1.45;
+}
+
+#composer-hint { margin-top: var(--sp-2); }
+
+/* Round B (screenshot bug 5): the hint is one line, always — the old
+   two-line paragraph ate composer space. Short text + nowrap/ellipsis
+   guard so it can never wrap again, however narrow the phone. */
+#composer-hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- Error screen & toast ----------------------------------------------- */
+
+.error-screen {
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-4);
+  z-index: 100;
+}
+
+.error-card {
+  max-width: 420px;
+  width: 100%;
+  padding: var(--sp-8) var(--sp-6);
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-lg);
+}
+
+.error-card h2 {
+  font-size: var(--fs-h2);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0 0 var(--sp-2);
+}
+
+.error-card p {
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.55;
+  margin: 0 0 var(--sp-5);
+}
+
+.error-card button { width: 100%; }
+
+.toast {
+  position: fixed;
+  /* Round B: rides above the keyboard too, like the composer. */
+  bottom: calc(96px + var(--kb-height, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  background: var(--surface-3);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-pill);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+  z-index: 101;
+  box-shadow: var(--shadow-md);
+  animation: toast-enter var(--dur-med) var(--ease-out) both;
+}
+
+/* --- Narrow phones ------------------------------------------------------ */
+
+/* Fold-in fix, kept: at phone widths the header (title + four buttons)
+   otherwise wraps into a five-line block. Two rows instead — title on
+   its own line, truncated with an ellipsis, buttons below. */
+@media (max-width: 560px) {
+  #app-header { flex-wrap: wrap; row-gap: var(--sp-2); }
+
+  #app-header > div:first-child {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  #app-header .sub {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hdr-btns { flex-wrap: wrap; }
+
+  .hdr-btns button {
+    min-height: 44px;
+    font-size: var(--fs-small);
+    padding: 0 var(--sp-3);
+    white-space: nowrap;
+  }
+
+  .msg { max-width: 92%; }
+
+  .approval-btns button { flex: 1 1 100%; }
+}
+
+/* Very narrow phones: keep the composer usable, never overflowing. */
+@media (max-width: 380px) {
+  .view { padding-left: var(--sp-3); padding-right: var(--sp-3); }
+
+  #btn-voice, #btn-attach { padding: 0 var(--sp-2); }
+
+  #composer { padding-left: var(--sp-2); padding-right: var(--sp-2); }
+
+  /* Round 3: thread rows stay roomy but compact — smaller avatar and
+     padding, title/preview still truncate instead of wrapping. */
+  .thread { padding: var(--sp-2) var(--sp-2); gap: var(--sp-2); }
+  .t-avatar { width: 34px; height: 34px; font-size: 14px; }
+  .t-time { font-size: 11px; }
+}
+
+/* --- Wide screens ------------------------------------------------------- */
+
+@media (min-width: 900px) {
+  body { max-width: 780px; }
+
+  #composer {
+    margin: var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom) + var(--kb-height, 0px));
+    border-radius: var(--r-lg);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-md);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* List rows highlight in place — no lift; the open row keeps its tint. */
+  .thread:hover {
+    background: var(--surface);
+    border-color: transparent;
+  }
+
+  .thread-open:hover {
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  .secure-row:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-md);
+    border-color: var(--line-strong);
+  }
+
+  .msg.assistant:hover {
+    background: color-mix(in srgb, var(--surface) 88%, var(--fg));
+  }
+
+  .msg.user:hover { filter: brightness(1.06); }
+
+  .ghost:hover,
+  #btn-voice:hover,
+  #btn-attach:hover,
+  .listen-btn:hover { border-color: var(--accent); }
+
+  .btn-always:hover { background: color-mix(in srgb, var(--btn) 12%, transparent); }
+  .btn-deny:hover   { background: color-mix(in srgb, var(--destructive) 12%, transparent); }
+}
+
+/* --- Motion ------------------------------------------------------------- */
+
+@keyframes msg-switch-reveal {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes toast-enter {
+  from { opacity: 0; transform: translateX(-50%) translateY(6px); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-switch,
+  .view-enter,
+  .msg-skeleton-line,
+  .toast { animation: none !important; }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* Round A: plain loading line (threads list while the first page
+   fetches). Same tokens as .empty, no border — it is transient. */
+.loading {
+  text-align: center;
+  color: var(--hint);
+  font-size: 14px;
+  line-height: 1.55;
+  padding: var(--sp-6) var(--sp-4);
+}
+
+/* Threads-list error state (added by Mini App M6 fix, after the restyle).
+   Same premium-dark tokens as .error-card: warm destructive accent,
+   surface background, full-width retry button. Round B: was hardcoded
+   hex, now the same tokens as the rest of the file. */
+.threads-error {
+  margin: 12px 16px;
+  padding: 16px;
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--fg);
+}
+.threads-error-text {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg-2);
+}
+.threads-error button {
+  width: 100%;
+}

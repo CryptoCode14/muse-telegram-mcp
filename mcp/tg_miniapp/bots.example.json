@@ -1,0 +1,1 @@
+{"_comment":"Example bot display-name map for the Mini App (app.js). The served /tg-app/bots.json endpoint returns the server-side BOTS_JSON registry in this same shape; this file documents the format for operators who serve the static bundle elsewhere. Copy to bots.json next to app.js and edit.","bots":{"example-bot":{"display_name":"Example Bot"}}}

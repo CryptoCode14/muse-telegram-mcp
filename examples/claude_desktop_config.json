@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "muse": {
+      "command": "node",
+      "args": ["/absolute/path/to/muse-telegram-mcp/muse-server.mjs"],
+      "env": {
+        "MUSE_PROFILE_DIR": "/absolute/path/to/muse-telegram-mcp/.muse-profile"
+      }
+    }
+  }
+}

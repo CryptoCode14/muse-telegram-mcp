@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0d10">
+<title>Chat</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="/tg-app/app.css?v=20261201-r6">
+<script src="/tg-app/app.js?v=20261201-r6" defer></script>
+</head>
+<body>
+<header id="app-header"><div><h1 id="bot-name">Chat</h1><div id="thread-title" class="sub">Loading…</div><span id="build-stamp" class="build-stamp">build 20261201-r6</span></div><div class="hdr-btns"><button id="btn-new" type="button">New chat</button><button id="btn-threads" type="button">Threads</button><button id="btn-approvals" type="button">Approvals <span id="approvals-badge" class="badge" hidden></span></button><button id="btn-secure" type="button">Secure</button></div></header>
+<main>
+<section id="view-threads" class="view" aria-label="Chats"><h2 class="view-heading">Chats</h2><input id="thread-search" type="search" placeholder="Search chats…" autocomplete="off" aria-label="Search chats"><div id="threads-loading" class="loading" role="status" hidden>Loading chats…</div><div id="thread-list"></div><button id="btn-more-threads" type="button" class="ghost wide">Load more threads</button><div id="threads-empty" class="empty" role="status" hidden>No chats yet.</div></section>
+<section id="view-chat" class="view" hidden>
+<div id="chat-tools"><button id="btn-older" type="button" class="ghost">Load older messages</button><input id="chat-search" type="search" placeholder="Search in this chat…" autocomplete="off" aria-label="Search messages in this chat"><span id="chat-search-count" class="chat-search-count" role="status" aria-live="polite"></span><button id="btn-media" type="button" class="ghost">Media</button></div>
+<div id="media-panel" hidden><div id="media-list"></div><button id="btn-media-close" type="button" class="ghost">Close media</button></div>
+<div id="messages"></div>
+<div id="stream-status" class="status" role="status" aria-live="polite" hidden></div>
+</section>
+<section id="view-approvals" class="view" hidden><h2>Approvals</h2><div id="approvals-list"></div><div id="approvals-empty" class="empty" role="status" hidden>Nothing waiting right now.</div><button id="btn-approvals-refresh" type="button" class="ghost wide">Refresh</button><div id="approvals-note" class="hint"></div></section>
+<section id="view-secure" class="view" hidden><h2>Secure credentials</h2><div id="secure-list"></div><div id="secure-empty" class="empty" role="status" hidden>No credential requests waiting.</div><div id="secure-form" hidden><div id="secure-form-title" class="sub"></div><div class="secure-form-row"><label for="secure-site">Site / URL</label><input id="secure-site" type="text" autocomplete="off"></div><div class="secure-form-row"><label for="secure-username">Username</label><input id="secure-username" type="text" autocomplete="username"></div><div class="secure-form-row"><label for="secure-password">Password</label><input id="secure-password" type="password" autocomplete="current-password"></div><div class="secure-form-row"><button id="btn-secure-submit" type="button">Submit securely</button><button id="btn-secure-cancel" type="button" class="ghost">Cancel</button></div><div id="secure-msg" class="hint"></div></div></section>
+</main>
+<footer id="composer"><div id="voice-status" class="voice-status" hidden><span id="voice-status-text">Recording… 0s</span><button id="btn-voice-stop" type="button">Stop</button></div><div id="attach-chip" class="chip" hidden></div><div class="composer-row"><button id="btn-voice" type="button" title="Record a voice note" aria-label="Record a voice note">Voice</button><button id="btn-attach" type="button" title="Attach a file" aria-label="Attach a file">Attach</button><input id="file-input" type="file" hidden><textarea id="prompt-input" rows="1" placeholder="Message…"></textarea><button id="btn-send" type="button" aria-label="Send message">↑</button></div><div id="composer-hint" class="hint" title="Replies stream in chunks; if you close the app, the reply is saved in this thread and appears when you reopen it.">Streams in chunks — safe to close mid-reply.</div></footer>
+<div id="error-screen" class="error-screen" role="alert" hidden><div class="error-card"><h2 id="error-title">Couldn’t open chat</h2><p id="error-text"></p><button id="btn-retry" type="button">Try again</button></div></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

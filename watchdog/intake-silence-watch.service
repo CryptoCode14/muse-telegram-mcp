@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for silent NATS intakes (dead ControlMaster / stuck consumer)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=watchdog
+ExecStart=/usr/bin/python3 /opt/intake-silence-watch/intake-silence-watch.py
