@@ -12,7 +12,7 @@ Routes (public, guarded by a one-time token + Telegram initData validation):
 
 Bots (bot slug -> Telegram bot token source) come from the BOTS_JSON
 registry: the BOTS_JSON environment variable (a JSON object) or the file
-named by BOTS_JSON_FILE — see bots.example.json for the format. Each bot
+named by BOTS_JSON_FILE — see mcp/bots.example.json for the format. Each bot
 reads its token from <BOT_TOKEN_DIR>/<slug>/token.env (BOT_TOKEN_DIR
 defaults to ./tokens), or from the JSON file named by TOKEN_JSON_FILE
 when its registry entry sets "token_source": "json".
@@ -73,7 +73,7 @@ LEGACY_STATUS_FILE = os.path.join(BASE_DIR, "status.json")
 
 def _load_bots():
     """Load the bot registry from BOTS_JSON (a JSON string) or
-    BOTS_JSON_FILE (path to a JSON file, e.g. bots.example.json).
+    BOTS_JSON_FILE (path to a JSON file, e.g. mcp/bots.example.json).
 
     Returns {slug: {"display_name": ..., "shim_port": int, ...}}.
     With neither set (or on an unreadable value), defaults to a single

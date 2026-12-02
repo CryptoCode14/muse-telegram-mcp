@@ -55,7 +55,7 @@ SHIM_READ_TIMEOUT = 10               # seconds, per bot, best effort
 DECIDE_TIMEOUT = 60
 
 # Bots polled by the panel, in registry order (BOTS_JSON; see
-# tg_secure_form.py, example in bots.example.json).
+# tg_secure_form.py, example in mcp/bots.example.json).
 BOT_ORDER = tuple(SHIM_PORTS)
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,200}$")

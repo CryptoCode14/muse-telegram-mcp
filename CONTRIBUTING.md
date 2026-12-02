@@ -33,7 +33,29 @@ node muse-cli.mjs "Say hello in three words."
 - **Exactly one `finish_reason` chunk** per streamed completion.
 - **Tool calling is prompt-injected and decision-only** ("do not execute") — otherwise Muse tries to actually perform the action and hangs.
 - **Prompts go out verbatim.** Never wrap a message in `### USER/### ASSISTANT` roleplay markers or a "continue the conversation" wrapper — Muse detects that as prompt-injection and refuses. Attachments are set on the hidden composer `input[type="file"]`.
-- **No secrets in the repo, ever.** No Chrome profiles, no captures (`*.har`), no tokens.
+- **Public-repo standard (see below).** Nothing team-specific in tracked code, ever.
+
+
+## Public-repo standard
+
+Everything in this repo is written generalized, so it can be pushed to
+GitHub as-is and anyone can download it and use it.
+
+- **No team-specific values in tracked code.** No hardcoded IDs, secrets,
+  hostnames, absolute paths, or bot/fleet names — placeholders and example
+  config only (see `mcp/bots.example.json` and `.env.example`).
+- **Local config lives in gitignored files.** Bot tokens, owner IDs, shim
+  ports, and host paths go in a local `bots.json` / `.env` (both
+  gitignored), never in code. No Chrome profiles, no captures (`*.har`),
+  no tokens.
+- **Example config is usable as-is.** Copy `mcp/bots.example.json` to
+  `bots.json`, fill in your own values, run. A fresh clone must work
+  without editing tracked files.
+- **Tests use fixtures only.** Test fixtures use the placeholder ID
+  `111111111` and `example.invalid` hosts — never real IDs, tokens, or
+  hosts.
+- **Check before you push.** Grep your diff for IDs, tokens, hostnames,
+  absolute paths, and bot names before pushing to a public branch.
 
 ## Verify
 

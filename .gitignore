@@ -10,3 +10,16 @@ token.env
 *.pem
 # OS
 .DS_Store
+# Byte-compiled Python (never commit)
+__pycache__/
+*.pyc
+# Local bot registry + runtime state (never commit; see mcp/bots.example.json)
+bots.json
+mcp/bots.json
+bots/
+tokens/
+tg-secure/
+downloads/
+state.json
+status.json
+config.local.json

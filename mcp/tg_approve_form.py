@@ -27,7 +27,7 @@ One-time tokens are per-approval: <TG_SECURE_DIR>/approve-tokens/
 come from the token record server-side, never from the client.
 
 Shim ports come from the BOTS_JSON registry (see tg_secure_form.py;
-example in bots.example.json). A bot with no shim port cannot use this
+example in mcp/bots.example.json). A bot with no shim port cannot use this
 flow (new_approve_token rejects it).
 
 initData validation is reused from tg_secure_form (do NOT regress it):
@@ -77,7 +77,7 @@ MAX_BODY_BYTES = 64 * 1024
 TOKEN_TTL_S = 2 * 3600
 
 # Bot slug -> Muse shim port, from the BOTS_JSON registry
-# (see tg_secure_form.py; example in bots.example.json).
+# (see tg_secure_form.py; example in mcp/bots.example.json).
 # (SHIM_PORTS is imported from tg_secure_form; see the import above.)
 
 DECISIONS = dict(shim_decide.DECISION_SPECS)

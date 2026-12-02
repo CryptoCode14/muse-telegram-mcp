@@ -63,7 +63,7 @@ SHIM_MODEL = "muse-spark-1.3"
 PING_INTERVAL_SECONDS = 25.0
 
 # Bot slug -> loopback shim port, from the BOTS_JSON registry
-# (see tg_secure_form.py; example in bots.example.json). Bots without
+# (see tg_secure_form.py; example in mcp/bots.example.json). Bots without
 # a shim port are rejected.
 # (SHIM_PORTS is imported from tg_secure_form; see the import above.)
 

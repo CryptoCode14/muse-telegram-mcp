@@ -8,9 +8,11 @@ MCP tool will call), and on verified success securely deletes the password
 file and marks the request consumed.
 
 Call path (per-bot account model): each bot has its own muse-mcp instance
-with its own Chrome profile and shim port, configured in
-<BOTS_DIR>/<bot>/muse-mcp.env (MUSE_SHIM_PORT). The worker reads
-that file to find the owning instance and POSTs to
+with its own Chrome profile and shim port, configured in the shared
+BOTS_JSON registry — the BOTS_JSON environment variable (an inline JSON
+object) or the file named by BOTS_JSON_FILE, the same registry
+tg_secure_form.py reads (see mcp/bots.example.json). The worker reads
+that registry to find the owning instance and POSTs to
 http://127.0.0.1:<port>/v1/muse/secure-store-fill. If the bot has no
 muse-mcp instance (e.g. a bot configured without one) or the instance
 has no fill endpoint,
@@ -47,12 +49,53 @@ import urllib.request
 
 BASE_DIR = os.environ.get("TG_SECURE_DIR", "./tg-secure")
 REQUEST_DIR = os.path.join(BASE_DIR, "requests")
-BOTS_DIR = os.environ.get("BOTS_DIR", "./bots")
 
-# Test seam: env overrides used ONLY by the unit tests (temp dirs).
+# Test seam: env override used ONLY by the unit tests (temp dirs).
 BASE_DIR = os.environ.get("FILL_WORKER_BASE_DIR", BASE_DIR)
 REQUEST_DIR = os.path.join(BASE_DIR, "requests")
-BOTS_DIR = os.environ.get("FILL_WORKER_BOTS_DIR", BOTS_DIR)
+
+
+def _load_bots():
+    """Load the bot registry from BOTS_JSON (an inline JSON string) or
+    BOTS_JSON_FILE (path to a JSON file) — the same shared registry
+    tg_secure_form.py reads (see mcp/bots.example.json).
+
+    Returns {slug: {"display_name": ..., "shim_port": int, ...}}.
+    With neither set (or on an unreadable value), returns {}: the worker
+    knows no bots and refuses every fill. There is deliberately no
+    example-bot default here — a fill must never go to a placeholder
+    instance.
+    """
+    data = None
+    raw = os.environ.get("BOTS_JSON")
+    if raw:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+    if data is None:
+        path = os.environ.get("BOTS_JSON_FILE")
+        if path:
+            try:
+                with open(path, "r") as fh:
+                    data = json.load(fh)
+            except Exception:
+                data = None
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for slug, entry in data.items():
+        if not isinstance(slug, str) or not slug.strip():
+            continue
+        if not isinstance(entry, dict):
+            entry = {}
+        out[slug.strip()] = entry
+    return out
+
+
+# Bot registry (slug -> {"display_name", "shim_port", ...}), from
+# BOTS_JSON / BOTS_JSON_FILE. Tests override this dict directly.
+BOTS = _load_bots()
 
 FILL_TIMEOUT_S = 120
 HEALTH_TIMEOUT_S = 10
@@ -115,20 +158,20 @@ def list_filled_requests(base_dir=None):
 def shim_port_for_bot(bot):
     """Shim port of the bot's own muse-mcp instance, or None.
 
-    Read from <BOTS_DIR>/<bot>/muse-mcp.env (MUSE_SHIM_PORT).
-    No env file / no port => the bot has no muse-mcp instance.
+    Read from the shared BOTS_JSON registry (BOTS). No registry entry /
+    no shim_port => the bot has no muse-mcp instance.
     """
-    env_path = os.path.join(BOTS_DIR, bot, "muse-mcp.env")
-    try:
-        with open(env_path) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("MUSE_SHIM_PORT="):
-                    port = int(line.split("=", 1)[1].strip())
-                    return port if port > 0 else None
-    except Exception:
+    entry = BOTS.get(bot)
+    if not isinstance(entry, dict):
         return None
-    return None
+    port = entry.get("shim_port")
+    if isinstance(port, bool):
+        return None
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    return port if port > 0 else None
 
 
 def _http_json(method, url, body=None, timeout=10):

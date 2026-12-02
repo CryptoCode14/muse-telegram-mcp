@@ -229,7 +229,7 @@ A Telegram Mini App served by `mcp/tg_miniapp.py` (static bundle `index.html` / 
 
 ### Secure form (`mcp/tg_secure_form.py`)
 
-A one-time, owner-only web form for collecting a credential a bot needs (for example a password to store in Muse's Secure Store). Each form is minted for one bot and one purpose, is only submittable by the owner's Telegram user ID, and expires after use. Bot tokens are never stored in the repo — they come from the environment or from `bots.json` (see `bots.example.json`).
+A one-time, owner-only web form for collecting a credential a bot needs (for example a password to store in Muse's Secure Store). Each form is minted for one bot and one purpose, is only submittable by the owner's Telegram user ID, and expires after use. Bot tokens are never stored in the repo — they come from the environment or from `bots.json` (see `mcp/bots.example.json`).
 
 ### Watchdog (`watchdog/`)
 
@@ -243,7 +243,8 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token from BotFather (one per bot) |
 | `OWNER_ID` | the owner's Telegram user ID — only this user may use the bot or submit secure forms |
-| `BOTS_JSON` | path to a JSON file mapping bot slugs to their shim URL / token source (see `bots.example.json`) |
+| `BOTS_JSON` | inline JSON object mapping bot slugs to {display_name, shim_port, token_file} (see `mcp/bots.example.json`) |
+| `BOTS_JSON_FILE` | path to a JSON file with the same mapping (see `mcp/bots.example.json`) |
 | `MUSE_SHIM_URL` | base URL of this bot's shim (default `http://127.0.0.1:8787/v1`) |
 | `NATS_URL` | task-bus URL, if the task-review tools are used |
 | `A2A_URL` | task-bus HTTP URL, if the task-review tools are used |
@@ -251,6 +252,27 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 | `CHROME_PATH` | path to the Chrome executable |
 
 ---
+
+
+## Public-repo standard
+
+Everything in this repo is written generalized, so it can be pushed to
+GitHub as-is and anyone can download it and use it.
+
+- **No team-specific values in tracked code.** No hardcoded IDs, secrets,
+  hostnames, absolute paths, or bot/fleet names — placeholders and example
+  config only (see `mcp/bots.example.json` and `.env.example`).
+- **Local config lives in gitignored files.** Bot tokens, owner IDs, shim
+  ports, and host paths go in a local `bots.json` / `.env` (both
+  gitignored), never in code.
+- **Example config is usable as-is.** Copy `mcp/bots.example.json` to
+  `bots.json`, fill in your own values, run. A fresh clone must work
+  without editing tracked files.
+- **Tests use fixtures only.** Test fixtures use the placeholder ID
+  `111111111` and `example.invalid` hosts — never real IDs, tokens, or
+  hosts.
+- **Check before you push.** Grep your diff for IDs, tokens, hostnames,
+  absolute paths, and bot names before pushing to a public branch.
 
 ## Use the OpenAI-compatible shim
 

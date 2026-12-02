@@ -414,7 +414,7 @@ async def _serve_static(path, qs, send, head_only, headers=None):
     if path == "/tg-app/bots.json":
         # Bot display names for the Mini App, from the server-side
         # BOTS_JSON registry (single source of truth; see
-        # tg_secure_form.py and bots.example.json). No auth: slugs and
+        # tg_secure_form.py and mcp/bots.example.json). No auth: slugs and
         # display names are not secrets.
         payload = {"bots": {
             slug: {"display_name": (entry.get("display_name") or slug)}

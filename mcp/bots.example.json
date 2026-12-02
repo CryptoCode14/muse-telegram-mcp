@@ -1,1 +1,8 @@
-{"_comment":"Example bot registry for the Telegram bridge (BOTS_JSON / BOTS_JSON_FILE). Copy to bots.json and edit, or pass the same JSON via the BOTS_JSON environment variable. Each bot needs a display_name and a loopback Muse shim port; token_file is optional and defaults to <BOT_TOKEN_DIR>/<slug>/token.env. A bot whose entry sets token_source to \"json\" reads its token from the JSON file named by the TOKEN_JSON_FILE environment variable instead.","example-bot":{"display_name":"Example Bot","shim_port":8791,"token_file":"./tokens/example-bot/token.env"}}
+{
+  "_comment": "Canonical bot registry for the Telegram bridge (BOTS_JSON / BOTS_JSON_FILE). This is the single example file: copy it to bots.json next to the mcp modules and edit, or pass the same JSON via the BOTS_JSON environment variable (an inline JSON string). BOTS_JSON_FILE names the JSON file instead. Each bot needs a display_name and a loopback Muse shim port; token_file is optional and defaults to <BOT_TOKEN_DIR>/<slug>/token.env. A bot whose entry sets token_source to \"json\" reads its token from the JSON file named by the TOKEN_JSON_FILE environment variable instead.",
+  "example-bot": {
+    "display_name": "Example Bot",
+    "shim_port": 8791,
+    "token_file": "./tokens/example-bot/token.env"
+  }
+}

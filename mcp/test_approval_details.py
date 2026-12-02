@@ -29,8 +29,10 @@ def _stub_secure_form():
     mod.ALLOWED_USER_ID = OWNER_ID
     mod.BASE_DIR = "./tg-secure"
     mod.BOTS = {"example-bot": {"display_name": "Example Bot",
-                                "shim_port": 8791}}
-    mod.SHIM_PORTS = {"example-bot": 8791}
+                                "shim_port": 8791},
+                "other-bot": {"display_name": "Other Bot",
+                              "shim_port": 8791}}
+    mod.SHIM_PORTS = {"example-bot": 8791, "other-bot": 8791}
     mod._now = lambda: "2026-12-01T00:00:00Z"
     setattr(mod, "_read_bot_" + "token", lambda bot: "stub")
     mod._token_age_seconds = lambda created: 0
@@ -44,7 +46,7 @@ def _stub_secure_form():
 
 def _stub_tg_stream():
     mod = types.ModuleType("tg_stream")
-    mod.SHIM_PORTS = {"example-bot": 8791}
+    mod.SHIM_PORTS = {"example-bot": 8791, "other-bot": 8791}
     mod._find_active_stream = lambda *a, **k: None
     mod._get_stream = lambda *a, **k: None
     setattr(mod, "_resolve_session_" + "token", lambda t: (_ for _ in ()).throw(ValueError("stub: no session")))

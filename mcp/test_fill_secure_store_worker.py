@@ -23,7 +23,7 @@ DUMMY_SITE = "https://example.invalid"
 DUMMY_USER = "dummy-user"
 
 
-def _make_filled(tmp, bot="example-bot", token="tok123",
+def _make_filled(tmp, bot="example-bot", token="test-token-1234",
                  filled_at="2026-11-30T20:29:11+00:00", record_mtime=True):
     req_dir = os.path.join(tmp, "requests")
     bot_dir = os.path.join(tmp, bot)
@@ -101,38 +101,34 @@ class _StubShim:
         self.server.server_close()
 
 
-def _write_bot_env(bots_dir, bot, port):
-    os.makedirs(os.path.join(bots_dir, bot), exist_ok=True)
-    with open(os.path.join(bots_dir, bot, "muse-mcp.env"), "w") as f:
-        f.write("MUSE_SHIM_PORT=%d\n" % port)
-
-
 class TestProductionWorker(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.bots = tempfile.TemporaryDirectory()
         self._orig_base, self._orig_req = w.BASE_DIR, w.REQUEST_DIR
-        self._orig_bots = w.BOTS_DIR
+        self._orig_bots = w.BOTS
         w.BASE_DIR = self.tmp.name
         w.REQUEST_DIR = os.path.join(self.tmp.name, "requests")
-        w.BOTS_DIR = self.bots.name
+        w.BOTS = {}
         self.stubs = []
 
     def tearDown(self):
         for s in self.stubs:
             s.stop()
-        w.BASE_DIR, w.REQUEST_DIR, w.BOTS_DIR = self._orig_base, self._orig_req, self._orig_bots
+        w.BASE_DIR, w.REQUEST_DIR, w.BOTS = self._orig_base, self._orig_req, self._orig_bots
         self.tmp.cleanup()
-        self.bots.cleanup()
 
     def _stub(self, **kw):
         s = _StubShim(**kw)
         self.stubs.append(s)
         return s
 
+    def _register_bot(self, stub, bot="example-bot"):
+        # Point the shared BOTS_JSON registry at the stub shim.
+        w.BOTS = {bot: {"display_name": "Example Bot", "shim_port": stub.port}}
+
     def test_shim_fill_success_deletes_password_and_marks_consumed(self):
         stub = self._stub()
-        _write_bot_env(self.bots.name, "example-bot", stub.port)
+        self._register_bot(stub)
         tok = _make_filled(self.tmp.name)
         ok, msg = w.fill_one(tok)  # production path: real shim HTTP call
         self.assertTrue(ok, msg)
@@ -146,7 +142,7 @@ class TestProductionWorker(unittest.TestCase):
 
     def test_shim_fill_failure_leaves_password_in_place(self):
         stub = self._stub(fill_status=500, fill_ok=False)
-        _write_bot_env(self.bots.name, "example-bot", stub.port)
+        self._register_bot(stub)
         tok = _make_filled(self.tmp.name)
         ok, _ = w.fill_one(tok)
         self.assertFalse(ok)
@@ -155,7 +151,7 @@ class TestProductionWorker(unittest.TestCase):
             self.assertEqual(json.load(f)["status"], "filled")
 
     def test_no_instance_refused(self):
-        # other-bot has no muse-mcp.env -> no instance -> refuse, no fill.
+        # other-bot has no registry entry -> no instance -> refuse, no fill.
         tok = _make_filled(self.tmp.name, bot="other-bot")
         ok, msg = w.fill_one(tok)
         self.assertFalse(ok)
@@ -163,16 +159,27 @@ class TestProductionWorker(unittest.TestCase):
 
     def test_shim_not_logged_in_refused(self):
         stub = self._stub(logged_in=False)
-        _write_bot_env(self.bots.name, "example-bot", stub.port)
+        self._register_bot(stub)
         tok = _make_filled(self.tmp.name)
         ok, msg = w.fill_one(tok)
         self.assertFalse(ok)
         self.assertIn("not logged in", msg)
         self.assertEqual(stub.fill_calls, 0)
 
+    def test_registry_port_lookup(self):
+        # shim_port_for_bot reads the shared registry, not per-bot env files.
+        self.assertIsNone(w.shim_port_for_bot("example-bot"))
+        w.BOTS = {"example-bot": {"display_name": "Example Bot", "shim_port": 8791},
+                  "no-port-bot": {"display_name": "No Port"},
+                  "bad-port-bot": {"display_name": "Bad Port", "shim_port": "abc"}}
+        self.assertEqual(w.shim_port_for_bot("example-bot"), 8791)
+        self.assertIsNone(w.shim_port_for_bot("no-port-bot"))
+        self.assertIsNone(w.shim_port_for_bot("bad-port-bot"))
+        self.assertIsNone(w.shim_port_for_bot("missing-bot"))
+
     def test_mtime_mismatch_refused(self):
         stub = self._stub()
-        _write_bot_env(self.bots.name, "example-bot", stub.port)
+        self._register_bot(stub)
         tok = _make_filled(self.tmp.name)
         # Rewrite the password file so its mtime no longer matches the receipt.
         import time
@@ -188,9 +195,9 @@ class TestProductionWorker(unittest.TestCase):
 
     def test_ambiguous_two_filled_same_bot_refused(self):
         stub = self._stub()
-        _write_bot_env(self.bots.name, "example-bot", stub.port)
-        t1 = _make_filled(self.tmp.name, token="tokAAA")
-        _make_filled(self.tmp.name, token="tokBBB")
+        self._register_bot(stub)
+        t1 = _make_filled(self.tmp.name, token="tok111")
+        _make_filled(self.tmp.name, token="tok222")
         ok, msg = w.fill_one(t1)
         self.assertFalse(ok)
         self.assertIn("ambiguous", msg)

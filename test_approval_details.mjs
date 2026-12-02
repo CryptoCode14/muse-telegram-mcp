@@ -6,6 +6,10 @@
 // and app.js summarizeApprovalForCard. No browser, no network, no live shim.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   decideApprovalInPage,
   classifyApprovalButton,
@@ -258,10 +262,24 @@ test('readApprovalDetailsInPage: no card, no probe', async () => {
   assert.deepEqual(r.buttons, [])
 })
 
+
+// ---------------------------------------------------------------- app.js loader
+// app.js is a classic browser bundle: no ESM exports, it publishes
+// window.MiniApp. Load it in a vm sandbox with a stub window so the
+// tests can reach its pure helpers (e.g. summarizeApprovalForCard).
+function loadMiniAppExports() {
+  const appPath = path.join(path.dirname(fileURLToPath(import.meta.url)),
+    'mcp', 'tg_miniapp', 'app.js')
+  const code = readFileSync(appPath, 'utf8')
+  const sandbox = { window: { addEventListener() {} }, console }
+  vm.createContext(sandbox)
+  vm.runInContext(code, sandbox, { filename: appPath })
+  return sandbox.window.MiniApp
+}
+
 // ---------------------------------------------------------------- app.js
 test('app.js summarizeApprovalForCard: Bot grouped card', async () => {
-  const ns = await import('./app.js')
-  const { summarizeApprovalForCard } = ns.default || ns
+  const { summarizeApprovalForCard } = loadMiniAppExports()
   const s = summarizeApprovalForCard({
     approval: '25 tasks need review\n\nReview',
     title: 'Bot wants to look up information online.',
@@ -278,8 +296,7 @@ test('app.js summarizeApprovalForCard: Bot grouped card', async () => {
 })
 
 test('app.js summarizeApprovalForCard: Bot single-action card', async () => {
-  const ns = await import('./app.js')
-  const { summarizeApprovalForCard } = ns.default || ns
+  const { summarizeApprovalForCard } = loadMiniAppExports()
   const s = summarizeApprovalForCard({
     approval: 'Allow Bot to upload this file and create a public link?\n\nBot wants to upload a.jpg to Muse storage.\nAllow\nDeny',
     title: 'Bot wants to upload a.jpg to Muse storage.',
@@ -292,8 +309,7 @@ test('app.js summarizeApprovalForCard: Bot single-action card', async () => {
 })
 
 test('app.js summarizeApprovalForCard: old server shape never disables buttons; missing details is honest', async () => {
-  const ns = await import('./app.js')
-  const { summarizeApprovalForCard } = ns.default || ns
+  const { summarizeApprovalForCard } = loadMiniAppExports()
   const old = summarizeApprovalForCard({ approval: '25 tasks need review\n\nReview' })
   assert.equal(old.alwaysAvailable, true) // no button list: assume available
   assert.equal(old.isReviewSummary, true)
