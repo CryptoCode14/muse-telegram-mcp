@@ -69,6 +69,104 @@ PING_INTERVAL_SECONDS = 25.0
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,200}$")
 
+# perf-r7 lane-server: in-memory session-token cache.
+#
+# _resolve_session_token used to read + JSON-parse + rewrite the token file
+# on EVERY /tg-* request. The cache skips the read/parse/rewrite on the
+# hot path, but it must NOT skip the mtime touch: the telegram daemon's
+# idle-close (L1) reads the newest session-token mtime as Mini App
+# activity, and a token whose mtime stops moving looks idle — the browser
+# would be closed under an active Mini App session. So a cache hit still
+# does os.utime() (one cheap syscall, no content write) and only rewrites
+# the file content at most once per _TOKEN_CACHE_REWRITE_SECONDS, so a
+# process restart never sees a `created` more than ~60 s stale. Cache
+# validity is judged on the entry's own timestamps (sliding 30-min TTL,
+# 8 h absolute cap — same semantics as the file path), and the entry is
+# only trusted while the file still exists with exactly the mtime the
+# cache last set: any external rewrite/delete (purge, another process)
+# changes the mtime and forces a full re-read. Single uvicorn worker, so
+# a module-level dict is the whole cache; bounded to _TOKEN_CACHE_MAX
+# entries (oldest evicted first).
+_TOKEN_CACHE = {}
+_TOKEN_CACHE_MAX = 512
+_TOKEN_CACHE_REWRITE_SECONDS = 60.0
+
+
+def _token_cache_store(token, bot, user_id, minted_iso, mtime_ns):
+    """Record a resolved token in the cache (bounded, oldest evicted)."""
+    now = time.time()
+    minted_epoch = None
+    if isinstance(minted_iso, str):
+        age = _age_seconds(minted_iso)
+        if age is not None:
+            minted_epoch = now - age
+    _TOKEN_CACHE[token] = {
+        "bot": bot,
+        "user_id": user_id,
+        "minted_iso": minted_iso,
+        "minted_epoch": minted_epoch,
+        "touched": now,
+        "written": now,
+        "mtime_ns": mtime_ns,
+    }
+    while len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+        _TOKEN_CACHE.pop(next(iter(_TOKEN_CACHE)), None)
+
+
+def _token_cache_touch(token, entry, path):
+    """Refresh a cache entry's activity (utime + timestamps).
+
+    Returns True when the caller may serve the cached (bot, user_id)
+    without touching the file content, False when the file content must
+    be rewritten first (rewrite interval elapsed) or the entry is dead.
+    Never raises: any failure here falls back to the full file path.
+    """
+    now = time.time()
+    if now - entry["touched"] > SESSION_TTL_SECONDS:
+        _delete_token_file(path)
+        _TOKEN_CACHE.pop(token, None)
+        return False
+    if entry["minted_epoch"] is not None and now - entry["minted_epoch"] > SESSION_MAX_AGE_SECONDS:
+        _delete_token_file(path)
+        _TOKEN_CACHE.pop(token, None)
+        return False
+    entry["touched"] = now
+    try:
+        ns = time.time_ns()
+        os.utime(path, ns=(ns, ns))
+        entry["mtime_ns"] = ns
+    except OSError:
+        pass
+    if now - entry["written"] >= _TOKEN_CACHE_REWRITE_SECONDS:
+        return False
+    return True
+
+
+def _token_cache_rewrite(token, entry, path):
+    """Rewrite a cached token's file content from the cache (no re-read).
+
+    Refreshes `created` to now so the on-disk record keeps tracking
+    activity; `minted` is preserved so the 8 h absolute cap is unchanged.
+    Returns True on success.
+    """
+    record = {
+        "bot": entry["bot"],
+        "user_id": entry["user_id"],
+        "created": _utc_now_iso(),
+        "minted": entry["minted_iso"],
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+    except OSError:
+        return False
+    try:
+        entry["mtime_ns"] = os.stat(path).st_mtime_ns
+    except OSError:
+        pass
+    entry["written"] = time.time()
+    return True
+
 # Title bug (2026-12-01): the Muse sidebar appends a volatile last-active
 # relative time to the row text ("Telegram 14h", "Main chat just now",
 # "Project Alpha – Tasks 21h"). The driver now strips it, but
@@ -260,15 +358,50 @@ def _mint_session_token(bot, user_id):
         except OSError:
             _delete_token_file(path)
             return None
+        try:
+            _token_cache_store(
+                token, bot, user_id, record["minted"],
+                os.stat(path).st_mtime_ns)
+        except OSError:
+            pass
         return token
     return None
 
 
 def _resolve_session_token(token):
-    """Resolve a session token to (bot, user_id), or (None, None) if invalid."""
+    """Resolve a session token to (bot, user_id), or (None, None) if invalid.
+
+    Hot path is the in-memory cache (see _TOKEN_CACHE above): a hit whose
+    file still carries the mtime the cache last set is served without
+    reading the file at all, after a cheap os.utime() that keeps the
+    daemon's token-mtime activity signal moving. A miss, an externally
+    changed file, or the ~60 s rewrite interval falls through to the
+    original file read + rewrite, with the same 30-min sliding TTL and
+    8 h absolute cap.
+    """
     if not isinstance(token, str) or not TOKEN_RE.match(token):
         return (None, None)
     path = os.path.join(SESSION_TOKEN_DIR, token + ".json")
+    entry = _TOKEN_CACHE.get(token)
+    if entry is not None:
+        try:
+            mtime_ns = os.stat(path).st_mtime_ns
+        except OSError:
+            _TOKEN_CACHE.pop(token, None)
+            return (None, None)
+        if mtime_ns != entry["mtime_ns"]:
+            # Externally rewritten/deleted-and-recreated: do not trust it.
+            _TOKEN_CACHE.pop(token, None)
+        elif _token_cache_touch(token, entry, path):
+            return (entry["bot"], entry["user_id"])
+        elif token in _TOKEN_CACHE:
+            # Rewrite interval elapsed (entry still alive): refresh the
+            # file content from the cache instead of re-reading it.
+            if _token_cache_rewrite(token, entry, path):
+                return (entry["bot"], entry["user_id"])
+            _TOKEN_CACHE.pop(token, None)
+        else:
+            return (None, None)
     try:
         with open(path, "r", encoding="utf-8") as handle:
             record = json.load(handle)
@@ -303,6 +436,12 @@ def _resolve_session_token(token):
         with open(path, "w") as f:
             json.dump(record, f)
     except Exception:
+        pass
+    try:
+        _token_cache_store(
+            token, bot, user_id, record.get("minted"),
+            os.stat(path).st_mtime_ns)
+    except OSError:
         pass
     return (bot, user_id)
 

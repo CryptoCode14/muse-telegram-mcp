@@ -15,6 +15,8 @@ Entry point: handle_tg_miniapp(scope, receive, send) -> bool
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import json
 import os
 import secrets
@@ -260,10 +262,10 @@ def _error(message):
 # ASGI send helpers
 # --------------------------------------------------------------------------
 
-async def _send_bytes(send, status, body, content_type, extra_headers=None, head_only=False):
+async def _send_bytes(send, status, body, content_type, extra_headers=None, head_only=False, cache_control="no-store"):
     headers = [
         (b"content-type", content_type.encode("latin-1")),
-        (b"cache-control", b"no-store"),
+        (b"cache-control", cache_control.encode("latin-1")),
         (b"content-length", str(len(body)).encode("latin-1")),
     ]
     for key, value in (extra_headers or ()):
@@ -274,6 +276,70 @@ async def _send_bytes(send, status, body, content_type, extra_headers=None, head
         "body": b"" if head_only else body,
         "more_body": False,
     })
+
+
+# --------------------------------------------------------------------------
+# perf-r7 lane-server: static-file cache (gzip + ETag + immutable caching)
+#
+# BEFORE (BASELINE.md): app.js (210 KB) and app.css (43 KB) were served
+# uncompressed with `cache-control: no-store` and no ETag, so every Mini
+# App open re-downloaded ~253 KB. Now versioned statics (?v=...) are
+# served gzip-compressed (brotli is not installed on the VM) with a
+# content ETag and `public, max-age=31536000, immutable`; a version bump
+# changes the URL, so the cache can never serve a stale bundle. An
+# unversioned static still gets an ETag and a short 1 h max-age, and
+# If-None-Match answers 304. index.html keeps no-store (it carries the
+# version query, so it must always be fresh). JSON/dynamic routes are
+# untouched: _send_json/_send_json_raw still send no-store.
+# Entries are keyed by filename and invalidated when the file's
+# (mtime_ns, size) changes, so a deploy is picked up without a restart.
+# --------------------------------------------------------------------------
+
+_STATIC_CACHE = {}
+_STATIC_MAX_AGE_VERSIONED = 31536000
+_STATIC_MAX_AGE_UNVERSIONED = 3600
+
+
+def _static_entry(filename):
+    """(data, gzipped, etag) for a static file, cached by (mtime, size)."""
+    full_path = os.path.join(APP_DIR, filename)
+    try:
+        stat = os.stat(full_path)
+    except OSError:
+        return None
+    key = (filename, stat.st_mtime_ns, stat.st_size)
+    entry = _STATIC_CACHE.get(filename)
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    data = _read_file(full_path)
+    if data is None:
+        return None
+    etag = '"%s"' % (hashlib.sha256(data).hexdigest(),)
+    try:
+        gzipped = gzip.compress(data, compresslevel=6)
+    except Exception:
+        gzipped = None
+    # Bound the cache to the files this module serves; stale keys for a
+    # filename are replaced, never accumulated.
+    _STATIC_CACHE[filename] = (key, (data, gzipped, etag))
+    return (data, gzipped, etag)
+
+
+def _client_accepts_gzip(headers):
+    for name, value in (headers or ()):
+        if name.lower() == b"accept-encoding" and b"gzip" in value.lower():
+            return True
+    return False
+
+
+def _header_value(headers, wanted):
+    for name, value in (headers or ()):
+        if name.lower() == wanted.lower().encode("latin-1"):
+            try:
+                return value.decode("latin-1")
+            except Exception:
+                return ""
+    return None
 
 
 async def _send_json(send, status, payload, head_only=False):
@@ -344,7 +410,7 @@ async def _read_json_body(receive, send):
 # route handlers
 # --------------------------------------------------------------------------
 
-async def _serve_static(path, qs, send, head_only):
+async def _serve_static(path, qs, send, head_only, headers=None):
     if path == "/tg-app/bots.json":
         # Bot display names for the Mini App, from the server-side
         # BOTS_JSON registry (single source of truth; see
@@ -373,13 +439,46 @@ async def _serve_static(path, qs, send, head_only):
         await _send_json(send, 404, _error("not found"), head_only=head_only)
         return
 
-    full_path = os.path.join(APP_DIR, filename)
-    data = await asyncio.to_thread(_read_file, full_path)
-    if data is None:
+    if filename == "index.html":
+        # The index carries the ?v= bundle version: always fresh.
+        data = await asyncio.to_thread(_read_file, os.path.join(APP_DIR, filename))
+        if data is None:
+            _log("static file missing: %s" % (filename,))
+            await _send_json(send, 500, _error("static file missing"), head_only=head_only)
+            return
+        await _send_bytes(send, 200, data, content_type, head_only=head_only)
+        return
+
+    entry = await asyncio.to_thread(_static_entry, filename)
+    if entry is None:
         _log("static file missing: %s" % (filename,))
         await _send_json(send, 500, _error("static file missing"), head_only=head_only)
         return
-    await _send_bytes(send, 200, data, content_type, head_only=head_only)
+    data, gzipped, etag = entry
+    versioned = _first(qs, "v") not in (None, "")
+    cache_control = (
+        "public, max-age=%d, immutable" % (_STATIC_MAX_AGE_VERSIONED,)
+        if versioned
+        else "public, max-age=%d, must-revalidate" % (_STATIC_MAX_AGE_UNVERSIONED,)
+    )
+    extra = [(b"etag", etag.encode("latin-1")), (b"vary", b"Accept-Encoding")]
+    if _header_value(headers, "if-none-match") == etag:
+        await _send_bytes(
+            send, 304, b"", content_type,
+            extra_headers=extra, head_only=head_only,
+            cache_control=cache_control)
+        return
+    if gzipped is not None and _client_accepts_gzip(headers):
+        extra = extra + [(b"content-encoding", b"gzip")]
+        await _send_bytes(
+            send, 200, gzipped, content_type,
+            extra_headers=extra, head_only=head_only,
+            cache_control=cache_control)
+        return
+    await _send_bytes(
+        send, 200, data, content_type,
+        extra_headers=extra, head_only=head_only,
+        cache_control=cache_control)
 
 
 async def _proxy(send, bot, shim_path, params, head_only, chats_mode=False):
@@ -439,6 +538,177 @@ async def _proxy(send, bot, shim_path, params, head_only, chats_mode=False):
         await _send_json(send, 200, parsed, head_only=head_only)
         return
     await _send_json_raw(send, status, body, head_only=head_only)
+
+
+# --------------------------------------------------------------------------
+# perf-r7 lane-server: /tg-chats server-side cache.
+#
+# BEFORE (BASELINE.md): a cold /tg-chats cost 7,760 ms — the driver
+# browser goes cold on idle-close, and the first call pays re-attach +
+# sidebar hydration + up to a 15 s row wait + a possible 2 s retry. That
+# was the first and biggest wait on every cold open, and everything else
+# queued behind it. Now the last-known thread list is served from memory
+# instantly (a few ms) and refreshed in the background (single-flight per
+# bot). The response is NEVER served as if fresh when it is not: a
+# cached payload carries "stale": true and "cached_at", and the client
+# replaces it when the background refresh lands. A list younger than
+# _CHATS_CACHE_FRESH_SECONDS is served as fresh ("stale": false) with no
+# refresh. The cache holds the FULL list (shim limit=100) and slices per
+# request exactly like the shim's pageSlice, so limit/offset behave the
+# same live or cached. A new thread invalidates the cache (see
+# _serve_stream_status: a status payload carrying new_thread_url drops
+# the entry), so the new-thread adoption lookup cannot sit on a stale
+# list for longer than one refresh. On a live-fetch failure with no
+# cache, the old 502/chats_unavailable behaviour is preserved.
+# Keeping the driver browser warm instead was considered and rejected
+# for this lane: the idle-close lives in the telegram daemon
+# (MUSE_IDLE_TIMEOUT, default 600 s) and exists to save ~1.3 GB of RAM
+# per bot; changing it is a deployment decision, not a server change.
+# --------------------------------------------------------------------------
+
+_CHATS_CACHE = {}
+_CHATS_CACHE_FRESH_SECONDS = 30.0
+_CHATS_CACHE_REFRESHING = set()
+
+
+def _chats_cache_slice(chats, limit, offset):
+    """Slice a full chat list like the shim's pageSlice (limit cap 100)."""
+    items = list(chats or [])
+    off = offset if isinstance(offset, int) and offset > 0 else 0
+    if isinstance(limit, int) and limit > 0:
+        return items[off:off + min(limit, 100)]
+    return items[off:]
+
+
+def _chats_cache_payload(chats, total, limit, offset, stale, cached_at, thread_url):
+    payload = {
+        "chats": chats,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "enumeration": "ok",
+        "stale": bool(stale),
+    }
+    if cached_at:
+        payload["cached_at"] = cached_at
+    if thread_url:
+        payload["threadUrl"] = thread_url
+    return payload
+
+
+def _chats_cache_iso(epoch):
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    except Exception:
+        return ""
+
+
+async def _fetch_chats_live(bot):
+    """Fetch the full thread list from the shim.
+
+    Returns (status, parsed, message): status 200 with the parsed shim
+    body on success; otherwise the status to answer with and an error
+    message (parsed None). Mirrors _proxy(chats_mode=True) validation:
+    non-200, non-JSON, or a missing/non-list chats field is a failure,
+    never an empty success.
+    """
+    url = _proxy_url(bot, "/v1/muse/chats", {"limit": "100", "offset": "0"})
+    if url is None:
+        return (403, None, "unknown bot")
+    try:
+        status, body = await asyncio.to_thread(_fetch, url)
+    except Exception:
+        _log("shim unreachable for bot %s" % (bot,))
+        return (502, None, "shim unreachable")
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        _log("shim returned non-JSON for bot %s" % (bot,))
+        return (502, None, "bad shim response")
+    if status != 200:
+        message = "chats unavailable"
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"]:
+                message = err["message"]
+            elif isinstance(err, str) and err:
+                message = err
+            elif isinstance(parsed.get("message"), str) and parsed["message"]:
+                message = parsed["message"]
+        return (status, None, message)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("chats"), list):
+        _log("shim returned no chats list for bot %s" % (bot,))
+        return (502, None, "bad shim response")
+    return (200, parsed, None)
+
+
+async def _refresh_chats_cache(bot):
+    """Background refresh of one bot's cached thread list (single-flight)."""
+    if bot in _CHATS_CACHE_REFRESHING:
+        return
+    _CHATS_CACHE_REFRESHING.add(bot)
+    try:
+        status, parsed, _message = await _fetch_chats_live(bot)
+        if status == 200 and parsed is not None:
+            _CHATS_CACHE[bot] = {
+                "chats": list(parsed.get("chats") or []),
+                "threadUrl": parsed.get("threadUrl") or "",
+                "fetched_at": time.time(),
+            }
+    finally:
+        _CHATS_CACHE_REFRESHING.discard(bot)
+
+
+async def _serve_chats(send, bot, params, head_only):
+    """GET /tg-chats — cached list instantly, background refresh if stale."""
+    try:
+        limit = int(params.get("limit")) if params.get("limit") not in (None, "") else None
+    except (TypeError, ValueError):
+        limit = None
+    try:
+        offset = int(params.get("offset")) if params.get("offset") not in (None, "") else 0
+    except (TypeError, ValueError):
+        offset = 0
+    if isinstance(limit, int) and limit <= 0:
+        limit = None
+    if not isinstance(offset, int) or offset < 0:
+        offset = 0
+
+    now = time.time()
+    entry = _CHATS_CACHE.get(bot)
+    if entry is not None:
+        age = now - entry["fetched_at"]
+        cached_at = _chats_cache_iso(entry["fetched_at"])
+        chats = _chats_cache_slice(entry["chats"], limit, offset)
+        if age < _CHATS_CACHE_FRESH_SECONDS:
+            await _send_json(send, 200, _chats_cache_payload(
+                chats, len(entry["chats"]), limit, offset,
+                False, cached_at, entry.get("threadUrl")), head_only=head_only)
+            return
+        await _send_json(send, 200, _chats_cache_payload(
+            chats, len(entry["chats"]), limit, offset,
+            True, cached_at, entry.get("threadUrl")), head_only=head_only)
+        asyncio.create_task(_refresh_chats_cache(bot))
+        return
+
+    status, parsed, message = await _fetch_chats_live(bot)
+    if status != 200 or parsed is None:
+        await _send_json(send, status, {
+            "status": "error", "code": "chats_unavailable",
+            "message": message or "chats unavailable",
+        }, head_only=head_only)
+        return
+    fetched_at = time.time()
+    _CHATS_CACHE[bot] = {
+        "chats": list(parsed.get("chats") or []),
+        "threadUrl": parsed.get("threadUrl") or "",
+        "fetched_at": fetched_at,
+    }
+    chats = _chats_cache_slice(_CHATS_CACHE[bot]["chats"], limit, offset)
+    await _send_json(send, 200, _chats_cache_payload(
+        chats, len(_CHATS_CACHE[bot]["chats"]), limit, offset,
+        False, _chats_cache_iso(fetched_at),
+        _CHATS_CACHE[bot]["threadUrl"]), head_only=head_only)
 
 
 async def _serve_approvals(send, bot, head_only):
@@ -541,6 +811,10 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         new_thread_id = record.get("new_thread_id")
         if isinstance(new_thread_id, str) and new_thread_id:
             payload["new_thread_id"] = new_thread_id
+        # perf-r7: a new thread exists that the cached thread list cannot
+        # know about yet — drop the cache so the next /tg-chats goes live
+        # instead of serving a list without it.
+        _CHATS_CACHE.pop(bot, None)
     await _send_json(send, 200, payload, head_only=head_only)
 
 
@@ -855,7 +1129,7 @@ async def handle_tg_miniapp(scope, receive, send):
         qs = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
 
         if path == "/tg-app" or path.startswith("/tg-app/"):
-            await _serve_static(path, qs, send, head_only)
+            await _serve_static(path, qs, send, head_only, headers=scope.get("headers"))
             return True
 
         if path == "/tg-approvals-decide":
@@ -878,7 +1152,7 @@ async def handle_tg_miniapp(scope, receive, send):
                 value = _first(qs, key)
                 if value is not None and value != "":
                     params[key] = value
-            await _proxy(send, bot, "/v1/muse/chats", params, head_only, chats_mode=True)
+            await _serve_chats(send, bot, params, head_only)
             return True
 
         if path == "/tg-chat":
@@ -887,6 +1161,16 @@ async def handle_tg_miniapp(scope, receive, send):
                 value = _first(qs, key)
                 if value is not None and value != "":
                     params[key] = value
+            # perf-r7: first page (offset 0) defaults to the driver's
+            # cheap first-page read (paint from the DOM window, capped
+            # scroll sweep); an explicit first_page=0 opts back into the
+            # full sweep. Older pages keep the full sweep.
+            first_page = _first(qs, "first_page")
+            offset_value = params.get("offset")
+            if first_page is not None and first_page != "":
+                params["first_page"] = first_page
+            elif offset_value is None or offset_value == "0":
+                params["first_page"] = "1"
             await _proxy(send, bot, "/v1/muse/chat", params, head_only)
             return True
 

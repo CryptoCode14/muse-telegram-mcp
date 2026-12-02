@@ -1955,12 +1955,55 @@ class MuseDriver {
    *   - a thread URL or bare thread id (uuid) -> navigated to directly
    *   - null/undefined   -> the home / main chat
    */
+  /** perf-r7: poll a thread-switch predicate until it confirms or the
+   *  budget (default 1500 ms) runs out. Returns true when the switch
+   *  confirmed, false on timeout — the caller proceeds either way, so a
+   *  slow UI costs at most the budget, never the open. A null predicate
+   *  (no switch to confirm, e.g. home/main chat) returns false at once.
+   */
+  async _waitForThreadSwitch(p, switched, timeoutMs = 1500) {
+    if (!switched) return false
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      try {
+        if (await switched()) return true
+      } catch { /* row detached mid-switch; keep polling */ }
+      await sleep(100)
+    }
+    try {
+      return await switched()
+    } catch {
+      return false
+    }
+  }
+
   async openChat(target) {
     return this._serial(() => this._openChat(target))
   }
 
   async _openChat(target) {
     const p = await this.requirePage()
+    const beforeUrl = p.url()
+    // perf-r7: the thread-switch readiness gate (replaces the old fixed
+    // sleep(1200)). `switched` is set per branch to whatever proves the
+    // click/navigation landed: the clicked row becoming the active row
+    // (aria-current/aria-selected, the same attribute _readThreadRows
+    // reads) or the URL moving. A same-thread open is already active, so
+    // the gate exits immediately; a real switch exits as soon as React
+    // flips the row (~100-300 ms live) instead of always paying 1.2 s.
+    // If the UI never confirms within the budget, we proceed anyway and
+    // waitForComposer() still runs below — the gate can only delay, never
+    // fail, the open.
+    let switched = null
+    const rowActive = (row) => async () => {
+      try {
+        if (p.url() !== beforeUrl) return true
+        const cur = await row.getAttribute('aria-current')
+        if (cur === 'page') return true
+        const sel = await row.getAttribute('aria-selected')
+        return sel === 'true'
+      } catch { return false }
+    }
     if (target === null || target === undefined || target === '') {
       await this.gotoApp()
     } else if (typeof target === 'number') {
@@ -1976,12 +2019,15 @@ class MuseDriver {
       const row = p.locator(SELECTORS.threadRow).nth(target)
       if (!(await row.count())) throw new Error(`chat index ${target} out of range`)
       await row.click()
+      switched = rowActive(row)
     } else {
       const s = String(target).trim()
       if (/^https?:\/\//i.test(s)) {
         await p.goto(s, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+        switched = async () => p.url() === s || p.url() !== beforeUrl
       } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
         await p.goto(`${APP_ORIGIN}/thread/${s}`, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+        switched = async () => p.url().includes(s)
       } else {
         await this.gotoApp()
         // Same hydration wait as the numeric branch: the name match
@@ -2001,6 +2047,7 @@ class MuseDriver {
             const retryRow = p.locator(SELECTORS.threadRow, { hasText: cleaned }).first()
             if (await retryRow.count()) {
               await retryRow.click()
+              switched = rowActive(retryRow)
             } else {
               throw new Error(`no chat matching "${s}"`)
             }
@@ -2009,10 +2056,11 @@ class MuseDriver {
           }
         } else {
           await row.click()
+          switched = rowActive(row)
         }
       }
     }
-    await sleep(1200)
+    await this._waitForThreadSwitch(p, switched)
     await this.waitForComposer()
     // Same baseline reset as _newChat: the thread changed, so the old
     // delta count and prompt digests no longer describe this transcript.
@@ -2021,12 +2069,30 @@ class MuseDriver {
     return { ok: true, url: p.url() }
   }
 
-  /** Read messages of the currently open chat. */
-  async readChat(max = 100, offset = 0) {
-    return this._serial(() => this._readChat(max, offset))
+  /** Read messages of the currently open chat. `opts.firstPage` (Mini App
+   *  first paint) paints from the DOM window the app already holds and
+   *  caps the scroll sweep — older history loads on demand afterwards.
+   */
+  async readChat(max = 100, offset = 0, opts = {}) {
+    return this._serial(() => this._readChat(max, offset, opts))
   }
 
-  async _readChat(max = 100, offset = 0) {
+  async _readChat(max = 100, offset = 0, opts = {}) {
+    // perf-r7 firstPage: the first paint only needs a viewport-full of
+    // the newest messages, not the full 100. The virtualized feed holds
+    // ~40 messages per window, so 40 is the paint threshold: if the DOM
+    // already holds that many, skip the sweep entirely; otherwise sweep
+    // at most 6 steps (was 20) at 250 ms per step (was 400 ms) and stop
+    // as soon as the window reaches 40. Older history is NOT lost — the
+    // response reports count = window + 1 with partial: true when the
+    // sweep was cut short, so the Mini App keeps its Load-older button
+    // (its `offset + page >= count` check would otherwise hide it) and
+    // pages the rest on demand with offset > 0, which keeps the full
+    // 20-step sweep. Non-firstPage reads are byte-for-byte unchanged.
+    const firstPage = !!(opts && opts.firstPage)
+    const FIRST_PAGE_PAINT_MSGS = 40
+    const maxScrollSteps = firstPage ? 6 : 20
+    const stepSleepMs = firstPage ? 250 : 400
     const p = await this.requirePage()
     const scrape = () => p.locator(SELECTORS.message).evaluateAll((els) =>
       els
@@ -2073,7 +2139,13 @@ class MuseDriver {
     let atTop = false
     let scrollDiag = { scrolled: null, geometry: [], counts: [all.length], firstKeys: [all.length ? 'm0:' + promptDigest(all[0].text || '') : null] }
     const needed = off + size
-    if (needed > all.length) {
+    // perf-r7: true only when the sweep below ran and observed maxTop
+    // == 0 (nothing scrollable: the window is the whole thread). Used
+    // for the firstPage count (see budgetCut): an exception mid-sweep
+    // must NOT prove completeness.
+    let sweepProvedComplete = false
+    // perf-r7: a first-page read with a full paint window skips the sweep.
+    if (needed > all.length && !(firstPage && all.length >= FIRST_PAGE_PAINT_MSGS)) {
       const preScrollAll = all;
       try {
         const geometry = await p.evaluate(scrollChainGeometry);
@@ -2118,10 +2190,10 @@ class MuseDriver {
           let grewUp = false;
           let lastGrewDir = null;
           async function stepTo(dir, target) {
-            if (scrollSets >= 20) return { count: prevCount, key: prevKey, grew: false };
+            if (scrollSets >= maxScrollSteps) return { count: prevCount, key: prevKey, grew: false };
             await container.evaluate((el, t) => { el.scrollTop = t; }, target);
             scrollSets++;
-            await sleep(400);
+            await sleep(stepSleepMs);
             const count = await p.locator(SELECTORS.message).count();
             const info = await firstInfo();
             const key = firstKeyOf(info);
@@ -2148,20 +2220,22 @@ class MuseDriver {
               ? [-Math.round(maxTop * 0.25), -Math.round(maxTop * 0.5), -Math.round(maxTop * 0.75), -maxTop]
               : [Math.round(maxTop * 0.25), Math.round(maxTop * 0.5), Math.round(maxTop * 0.75), maxTop];
             for (const t of downTargets) {
-              if (scrollSets >= 20) break;
+              if (scrollSets >= maxScrollSteps) break;
               const res = await stepTo('down', t);
               if (res.grew) { grewDown = true; lastGrewDir = 'down'; }
               if (res.count >= needed) break;
+              if (firstPage && res.count >= FIRST_PAGE_PAINT_MSGS) break;
             }
-            if (scrollSets < 20 && prevCount < needed) {
+            if (scrollSets < maxScrollSteps && prevCount < needed && !(firstPage && prevCount >= FIRST_PAGE_PAINT_MSGS)) {
               const upTargets = reversed
                 ? [-Math.round(maxTop * 0.75), -Math.round(maxTop * 0.5), -Math.round(maxTop * 0.25), 0]
                 : [Math.round(maxTop * 0.75), Math.round(maxTop * 0.5), Math.round(maxTop * 0.25), 0];
               for (const t of upTargets) {
-                if (scrollSets >= 20) break;
+                if (scrollSets >= maxScrollSteps) break;
                 const res = await stepTo('up', t);
                 if (res.grew) { grewUp = true; lastGrewDir = 'up'; }
                 if (res.count >= needed) break;
+                if (firstPage && res.count >= FIRST_PAGE_PAINT_MSGS) break;
               }
             }
             let winDir = null;
@@ -2176,9 +2250,9 @@ class MuseDriver {
             // sweep alone never counts as stabilised. The down target is
             // re-read live each iteration: loading older messages grows
             // scrollHeight, so the initial maxTop goes stale fast.
-            if (winDir && prevCount < needed && scrollSets < 20) {
+            if (winDir && prevCount < needed && scrollSets < maxScrollSteps && !(firstPage && prevCount >= FIRST_PAGE_PAINT_MSGS)) {
               let stable = 0;
-              while (scrollSets < 20) {
+              while (scrollSets < maxScrollSteps) {
                 // Re-read the loading end live each iteration: loading older
                 // messages grows scrollHeight, so the initial maxTop goes
                 // stale fast. Negative end when reversed, positive otherwise.
@@ -2191,6 +2265,7 @@ class MuseDriver {
                 const beforeKey = prevKey;
                 const res = await stepTo(winDir, target);
                 if (res.count >= needed) break;
+                if (firstPage && res.count >= FIRST_PAGE_PAINT_MSGS) break;
                 if (res.count === beforeCount && res.key === beforeKey && res.key !== null) {
                   stable += 1;
                   if (stable >= 2) { stabilised = true; break; }
@@ -2199,6 +2274,10 @@ class MuseDriver {
                 }
               }
             }
+          } else {
+            // perf-r7: nothing scrollable — the window already holds the
+            // whole thread, so the count below stays exact.
+            sweepProvedComplete = true
           }
           const firstRole = (prevInfo && prevInfo.role) || '';
           const firstKeyStable = scrollDiag.firstKeys.length >= 2 && scrollDiag.firstKeys[scrollDiag.firstKeys.length - 1] !== null && scrollDiag.firstKeys[scrollDiag.firstKeys.length - 1] === scrollDiag.firstKeys[scrollDiag.firstKeys.length - 2];
@@ -2235,10 +2314,25 @@ class MuseDriver {
     // text, computed before windowing so keys survive paging. The frontend
     // reconciles its optimistic sent bubble against a re-read by text, and
     // uses the key to tell messages apart.
+    // perf-r7 firstPage: when the sweep was cut short by the paint
+    // threshold / step budget (window smaller than requested, top not
+    // proven), the true total is unknown — reporting count = window
+    // would make the Mini App hide Load-older (`offset + page >=
+    // count`) and strand the older history. Report window + 1 ("at
+    // least one older message may exist") with partial: true; the next
+    // on-demand page (offset > 0, full sweep) settles the real total.
+    // A first-page read that DID prove the top, or whose sweep found
+    // nothing scrollable (maxTop == 0: the window is the whole thread),
+    // keeps the exact count.
+    const budgetCut = firstPage && !atTop && all.length < needed && !sweepProvedComplete
+    scrollDiag.firstPage = firstPage
+    scrollDiag.budgetCut = budgetCut
+    scrollDiag.sweepProvedComplete = sweepProvedComplete
     const keyed = all.map((m, i) => ({ ...m, key: `m${i}:${promptDigest(m.text || '')}` }))
     return {
       messages: messageWindow(keyed, size, off),
-      count: all.length,
+      count: budgetCut ? all.length + 1 : all.length,
+      partial: budgetCut,
       threadUrl: p.url(),
       offset: off,
       max: size,

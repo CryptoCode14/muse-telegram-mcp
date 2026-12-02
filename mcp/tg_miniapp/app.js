@@ -52,7 +52,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261201-r6";
+const MINIAPP_BUILD = "20261201-r7";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------
@@ -1056,6 +1056,8 @@ function cacheThread(target, messages, data) {
     if (typeof data.threadUrl === "string" && data.threadUrl !== "") entry.threadUrl = data.threadUrl;
   }
   entry.updatedAt = Date.now();
+  // r7: write-through to the durable cache so the next open paints instantly.
+  try { persistThreadEntry(k, entry); } catch (e) {}
   while (Object.keys(threadCache).length > THREAD_CACHE_MAX) {
     let oldestKey = null;
     let oldestUpdatedAt = Infinity;
@@ -1069,6 +1071,8 @@ function cacheThread(target, messages, data) {
     }
     if (oldestKey === null) break;
     delete threadCache[oldestKey];
+    // r7: eviction drops the durable copy too, or the next open reloads it.
+    try { removePersistedThread(oldestKey); } catch (e) {}
   }
   return entry;
 }
@@ -1096,11 +1100,157 @@ function isCacheComplete(entry) {
   return false;
 }
 
+// --- Perf r7: durable (localStorage) cache --------------------------------
+// threadCache above is memory-only, so every reopen re-paid the full
+// /tg-chats + /tg-chat backend wait (~2.4 s warm, ~12 s cold). r7 persists
+// the thread list and each thread's messages to localStorage (versioned
+// keys, per bot) so init() can paint synchronously before any fetch, then
+// refresh in the background and reconcile (see refreshThreadReplace).
+// Safety rules, enforced by the reconcile/validation in init():
+//  * only SERVER messages are ever persisted (cacheThread is only fed by
+//    /tg-chat responses) — a failed send lives in the outbox, never in
+//    the cache, so a stale paint can never show a failed send as sent;
+//  * a cached paint is provisional: the background /tg-chat replace
+//    refresh overwrites it wholesale on success, and init() drops it
+//    (and opens the validated fallback) when the fresh list + a failed
+//    refresh both say the thread is gone — a deleted/adopted thread is
+//    never resurrected.
+const PERSIST_CACHE_VERSION = 1;
+const PERSIST_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PERSIST_CACHE_MAX_MESSAGES = 100; // newest 100 per thread on disk; memory keeps the rest
+let cachedThreadsList = null; // last persisted first-page list, if any
+let cachedThreadsTotal = 0;
+let lastReplaceRefreshOk = null; // set by openThread's cached-path replace refresh; init() validates against it
+
+function persistThreadsKey(botName) {
+  return "muse:cache:v" + PERSIST_CACHE_VERSION + ":" + String(botName || "") + ":threads";
+}
+function persistThreadKey(botName, target) {
+  return "muse:cache:v" + PERSIST_CACHE_VERSION + ":" + String(botName || "") + ":thread:" + encodeURIComponent(String(target));
+}
+function persistThreadPrefix(botName) {
+  return "muse:cache:v" + PERSIST_CACHE_VERSION + ":" + String(botName || "") + ":thread:";
+}
+function lsGetSafe(key) {
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function lsSetSafe(key, value) {
+  try { localStorage.setItem(key, value); return true; } catch (e) { return false; }
+}
+function lsRemoveSafe(key) {
+  try { localStorage.removeItem(key); } catch (e) {}
+}
+// Bot for the boot-time cache load: init() has not run yet, so read the
+// ?bot= param straight from the URL. Returns "" when unknown.
+function bootBot() {
+  try {
+    const q = new URLSearchParams((typeof location !== "undefined" && location.search) || "");
+    return q.get("bot") || "";
+  } catch (e) { return ""; }
+}
+function persistThreadEntry(target, entry) {
+  if (!entry || !Array.isArray(entry.messages)) return;
+  const b = bot || bootBot();
+  if (!b) return;
+  const msgs = entry.messages.slice(-PERSIST_CACHE_MAX_MESSAGES);
+  lsSetSafe(persistThreadKey(b, target), JSON.stringify({
+    v: PERSIST_CACHE_VERSION, bot: b, target: String(target),
+    messages: msgs, count: entry.count, atTop: entry.atTop,
+    threadUrl: entry.threadUrl || null, savedAt: Date.now()
+  }));
+}
+function removePersistedThread(target) {
+  const b = bot || bootBot();
+  if (!b) return;
+  lsRemoveSafe(persistThreadKey(b, target));
+  const k = String(target);
+  if (threadCache[k]) delete threadCache[k];
+}
+function persistThreadsList(chats, total) {
+  const b = bot || bootBot();
+  if (!b || !Array.isArray(chats)) return;
+  lsSetSafe(persistThreadsKey(b), JSON.stringify({
+    v: PERSIST_CACHE_VERSION, bot: b, savedAt: Date.now(),
+    total: typeof total === "number" ? total : chats.length, chats: chats
+  }));
+}
+// Load the durable cache into memory. No DOM, no fetch — safe to run at
+// script load so init() can paint from it synchronously.
+function loadPersistedCache() {
+  const b = bootBot();
+  if (!b) return;
+  try {
+    const rawList = lsGetSafe(persistThreadsKey(b));
+    if (typeof rawList === "string" && rawList !== "") {
+      const parsed = JSON.parse(rawList);
+      if (parsed && parsed.v === PERSIST_CACHE_VERSION && parsed.bot === b &&
+          Array.isArray(parsed.chats) && typeof parsed.savedAt === "number" &&
+          Date.now() - parsed.savedAt <= PERSIST_CACHE_TTL_MS) {
+        cachedThreadsList = parsed.chats;
+        cachedThreadsTotal = typeof parsed.total === "number" ? parsed.total : parsed.chats.length;
+      }
+    }
+  } catch (e) {}
+  try {
+    const prefix = persistThreadPrefix(b);
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (typeof k === "string" && k.indexOf(prefix) === 0) keys.push(k);
+    }
+    const loaded = [];
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        const parsed = JSON.parse(lsGetSafe(keys[i]) || "");
+        if (!parsed || parsed.v !== PERSIST_CACHE_VERSION || parsed.bot !== b ||
+            typeof parsed.target !== "string" || !Array.isArray(parsed.messages) ||
+            typeof parsed.savedAt !== "number" ||
+            Date.now() - parsed.savedAt > PERSIST_CACHE_TTL_MS) continue;
+        const entry = {
+          messages: parsed.messages, count: parsed.count, atTop: parsed.atTop === true,
+          threadUrl: parsed.threadUrl || null, updatedAt: parsed.savedAt
+        };
+        threadCache[String(parsed.target)] = entry;
+        loaded.push({ target: String(parsed.target), at: parsed.savedAt });
+      } catch (e) {}
+    }
+    // Keep the memory cache within THREAD_CACHE_MAX (newest wins).
+    loaded.sort(function (a, b2) { return b2.at - a.at; });
+    for (let i = THREAD_CACHE_MAX; i < loaded.length; i++) {
+      delete threadCache[loaded[i].target];
+      lsRemoveSafe(persistThreadKey(b, loaded[i].target));
+    }
+  } catch (e) {}
+}
+// Replace a cache entry wholesale with fresh server data (reconcile path):
+// merge would keep messages the server no longer returns, so a deleted
+// message — or a whole stale thread — could survive the refresh.
+function cacheThreadReplace(target, messages, data) {
+  const k = String(target);
+  const res = mergeMessagesByKey([], Array.isArray(messages) ? messages : []);
+  const entry = {
+    messages: res.merged, count: null, atTop: false, threadUrl: null, updatedAt: Date.now()
+  };
+  if (data && typeof data === "object") {
+    if (typeof data.count === "number") entry.count = data.count;
+    if (data.atTop === true) entry.atTop = true;
+    if (typeof data.threadUrl === "string" && data.threadUrl !== "") entry.threadUrl = data.threadUrl;
+  }
+  threadCache[k] = entry;
+  persistThreadEntry(k, entry);
+  return entry;
+}
+try { loadPersistedCache(); } catch (e) {}
+
 // Fold-in round, Bug 2: synchronous paint from the client cache — no
 // await, no fetch, so a cached chat switch is instant.
 function renderCachedMessages(target) {
   const entry = getCachedThread(target);
   if (!entry || !Array.isArray(entry.messages) || entry.messages.length === 0) return 0;
+  // r7: a cached paint counts as loaded history for the stream re-attach
+  // check (tryReattachStreamInner returns early without lastChatData),
+  // so the rejoin can run concurrently with the background refresh.
+  lastChatData = { messages: entry.messages, count: entry.count, atTop: entry.atTop, threadUrl: entry.threadUrl || "" };
   currentChat = target;
   if (!currentThreadTitle) currentThreadTitle = String(target);
   const title = $("thread-title");
@@ -1535,15 +1685,63 @@ async function readLastThread() {
   }
 }
 
+// r7: the two CloudStorage round-trips on the critical path (last thread
+// + saved stream record) fire in parallel instead of sequentially, and
+// the stream record is handed to tryReattachStreamInner so it does NOT
+// re-read the same key later. Each cloudGet still falls back to its
+// localStorage mirror on null/timeout, as before.
+let prefetchedStreamRaw = null; // { raw, at } — consumed once by tryReattachStreamInner
+async function readLastThreadAndStream() {
+  const results = await Promise.all([
+    cloudGet(lastThreadKey(bot)),
+    cloudGet(streamKey(bot))
+  ]);
+  const raw = results[0];
+  const streamRaw = results[1];
+  if (typeof streamRaw === "string" && streamRaw !== "") {
+    prefetchedStreamRaw = { raw: streamRaw, at: Date.now() };
+  }
+  if (typeof raw !== "string" || raw === "") return null;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj.target === "string" && obj.target !== "") return obj;
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// r7: synchronous localStorage read of the last-thread record — the boot
+// paint path. CloudStorage is async and must not gate first paint; the
+// mirror is written by persistLastThread below (and cloudGet's own
+// fallback consults it too), so this is the same record readLastThread
+// would return, just without the round-trip.
+function readLastThreadSync() {
+  try {
+    const raw = lsGetSafe(lastThreadKey(bot));
+    if (typeof raw !== "string" || raw === "") return null;
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj.target === "string" && obj.target !== "") return obj;
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function persistLastThread() {
   if (currentChat == null || String(currentChat) === "") return;
+  const payload = JSON.stringify({
+    target: currentChat,
+    title: currentThreadTitle || currentChat,
+    threadUrl: currentThreadUrl || null,
+    ts: Date.now()
+  });
+  // r7: synchronous localStorage mirror FIRST — the boot paint reads this
+  // without waiting on CloudStorage. cloudSet still mirrors to Telegram
+  // CloudStorage as before.
+  try { localStorage.setItem(lastThreadKey(bot), payload); } catch (e) {}
   try {
-    await cloudSet(lastThreadKey(bot), JSON.stringify({
-      target: currentChat,
-      title: currentThreadTitle || currentChat,
-      threadUrl: currentThreadUrl || null,
-      ts: Date.now()
-    }));
+    await cloudSet(lastThreadKey(bot), payload);
   } catch (e) {}
 }
 
@@ -2879,6 +3077,91 @@ function clearThreadsError() {
   if (box) box.hidden = true;
 }
 
+// r7: thread-row builder, shared by the fresh list render and the
+// cached boot paint so both paint identical rows. Appends rows to
+// #thread-list; the caller clears the list first.
+function renderThreadRows(chats) {
+  const list = $("thread-list");
+  (Array.isArray(chats) ? chats : []).forEach(function (chat) {
+  // Round 3: Muse-like row — avatar + two lines (title + time /
+  // preview). The whole row is the tap target (role=button, keyboard
+  // operable); the old separate "Open" button is gone. Live activity
+  // is a dot + "Live now" in the preview line; the OPEN state is
+  // applied separately by markOpenThread() below.
+  const target = threadTargetOf(chat);
+  const title = threadTitleOf(chat);
+  const row = document.createElement("div");
+  row.className = "thread";
+  row.dataset.target = target;
+  row.setAttribute("role", "button");
+  row.setAttribute("tabindex", "0");
+  row.setAttribute("aria-label", "Open chat: " + title);
+  const open = function () {
+    haptic("selection");
+    openThread(target, title).catch(function (e) { showToast(e && e.message ? e.message : "Failed to open"); });
+  };
+  row.addEventListener("click", open);
+  row.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); }
+  });
+  const avatar = document.createElement("span");
+  avatar.className = "t-avatar";
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.textContent = (title.trim().charAt(0) || "\u2022").toUpperCase();
+  const body = document.createElement("div");
+  body.className = "t-body";
+  const top = document.createElement("div");
+  top.className = "t-top";
+  const titleEl = document.createElement("span");
+  titleEl.className = "t-title";
+  titleEl.textContent = title;
+  top.append(titleEl);
+  const pv = threadPreviewOf(chat);
+  const timeText = formatThreadTime(pv.ts);
+  if (timeText) {
+    const timeEl = document.createElement("span");
+    timeEl.className = "t-time";
+    timeEl.textContent = timeText;
+    top.append(timeEl);
+  }
+  const unread = threadUnreadOf(chat);
+  if (unread > 0) {
+    row.classList.add("thread-has-unread");
+    const badge = document.createElement("span");
+    badge.className = "t-unread";
+    badge.textContent = unread > 99 ? "99+" : String(unread);
+    top.append(badge);
+  }
+  const openPill = document.createElement("span");
+  openPill.className = "t-open-pill";
+  openPill.textContent = "Open";
+  top.append(openPill);
+  body.append(top);
+  if (pv.preview || (chat && chat.active === true)) {
+    const previewLine = document.createElement("div");
+    previewLine.className = "t-preview";
+    if (chat && chat.active === true) {
+      row.classList.add("thread-live");
+      const live = document.createElement("span");
+      live.className = "t-live";
+      const dot = document.createElement("span");
+      dot.className = "t-live-dot";
+      live.append(dot, document.createTextNode("Live now"));
+      previewLine.append(live);
+    }
+    if (pv.preview) {
+      const prevEl = document.createElement("span");
+      prevEl.className = "t-preview-text";
+      prevEl.textContent = pv.preview;
+      previewLine.append(prevEl);
+    }
+    body.append(previewLine);
+  }
+  row.append(avatar, body);
+  if (list) list.append(row);
+  });
+}
+
 async function fetchThreadsPage(offset, append) {
   let res;
   try {
@@ -2922,84 +3205,12 @@ async function fetchThreadsPage(offset, append) {
   if (!append) firstPageChats = chats;
   const list = $("thread-list");
   if (list && !append) list.replaceChildren();
-  chats.forEach(function (chat) {
-    // Round 3: Muse-like row — avatar + two lines (title + time /
-    // preview). The whole row is the tap target (role=button, keyboard
-    // operable); the old separate "Open" button is gone. Live activity
-    // is a dot + "Live now" in the preview line; the OPEN state is
-    // applied separately by markOpenThread() below.
-    const target = threadTargetOf(chat);
-    const title = threadTitleOf(chat);
-    const row = document.createElement("div");
-    row.className = "thread";
-    row.dataset.target = target;
-    row.setAttribute("role", "button");
-    row.setAttribute("tabindex", "0");
-    row.setAttribute("aria-label", "Open chat: " + title);
-    const open = function () {
-      haptic("selection");
-      openThread(target, title).catch(function (e) { showToast(e && e.message ? e.message : "Failed to open"); });
-    };
-    row.addEventListener("click", open);
-    row.addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); }
-    });
-    const avatar = document.createElement("span");
-    avatar.className = "t-avatar";
-    avatar.setAttribute("aria-hidden", "true");
-    avatar.textContent = (title.trim().charAt(0) || "\u2022").toUpperCase();
-    const body = document.createElement("div");
-    body.className = "t-body";
-    const top = document.createElement("div");
-    top.className = "t-top";
-    const titleEl = document.createElement("span");
-    titleEl.className = "t-title";
-    titleEl.textContent = title;
-    top.append(titleEl);
-    const pv = threadPreviewOf(chat);
-    const timeText = formatThreadTime(pv.ts);
-    if (timeText) {
-      const timeEl = document.createElement("span");
-      timeEl.className = "t-time";
-      timeEl.textContent = timeText;
-      top.append(timeEl);
-    }
-    const unread = threadUnreadOf(chat);
-    if (unread > 0) {
-      row.classList.add("thread-has-unread");
-      const badge = document.createElement("span");
-      badge.className = "t-unread";
-      badge.textContent = unread > 99 ? "99+" : String(unread);
-      top.append(badge);
-    }
-    const openPill = document.createElement("span");
-    openPill.className = "t-open-pill";
-    openPill.textContent = "Open";
-    top.append(openPill);
-    body.append(top);
-    if (pv.preview || (chat && chat.active === true)) {
-      const previewLine = document.createElement("div");
-      previewLine.className = "t-preview";
-      if (chat && chat.active === true) {
-        row.classList.add("thread-live");
-        const live = document.createElement("span");
-        live.className = "t-live";
-        const dot = document.createElement("span");
-        dot.className = "t-live-dot";
-        live.append(dot, document.createTextNode("Live now"));
-        previewLine.append(live);
-      }
-      if (pv.preview) {
-        const prevEl = document.createElement("span");
-        prevEl.className = "t-preview-text";
-        prevEl.textContent = pv.preview;
-        previewLine.append(prevEl);
-      }
-      body.append(previewLine);
-    }
-    row.append(avatar, body);
-    if (list) list.append(row);
-  });
+  // r7: persist the first page so the next open paints the list instantly.
+  // Merge guard (perf-r7): never persist a server-stale list over the
+  // durable cache — the background refresh will persist the fresh one.
+  if (!append && offset === 0 && data.stale !== true) { try { persistThreadsList(chats, data.total); } catch (e) {} }
+  renderThreadRows(chats);
+
   // Round 3: the open indicator survives a list refresh — re-mark the
   // row for the thread currently open in the chat view.
   try { markOpenThread(); } catch (e) {}
@@ -3164,6 +3375,12 @@ async function loadChat(offset, prepend, opts) {
   if (!prepend) { try { clearChatOverlays(); } catch (e) {} }
   const messages = Array.isArray(data.messages) ? data.messages : [];
   const container = $("messages");
+  // r7 (opts.replace): reconcile mode — the container holds a stale cached
+  // paint, so wipe it and paint exactly what the server returned (a
+  // delta append could never remove a message/thread the server no
+  // longer has). Pending bubbles are re-rendered below, as before.
+  const replace = !!(opts && opts.replace === true);
+  if (replace && container) container.replaceChildren();
   let renderList = messages;
   if (delta) {
     renderList = dedupeAgainstDom(container, messages);
@@ -3243,7 +3460,12 @@ async function loadChat(offset, prepend, opts) {
   try { refreshMessageStatuses(); } catch (e) {}
   // Always cache the full fetched page (not just the rendered delta) so the
   // entry accumulates complete history for instant re-opens.
-  if (currentChat != null && String(currentChat) !== "") cacheThread(currentChat, messages, data);
+  // r7: replace mode overwrites the entry wholesale instead of merging,
+  // so a stale cached paint cannot survive a fresh server read.
+  if (currentChat != null && String(currentChat) !== "") {
+    if (replace) cacheThreadReplace(currentChat, messages, data);
+    else cacheThread(currentChat, messages, data);
+  }
   // Fix round, Bug 4: re-render this thread's still-unconfirmed sends at
   // the bottom (a re-read that does not echo them yet must not drop them).
   // Prepend passes skip this: the pending bubbles are already on screen
@@ -3300,6 +3522,26 @@ async function refreshThreadDelta(target) {
     return true;
   } catch (e) {
     showToast(e && e.message ? e.message : "Failed to refresh");
+    return false;
+  } finally {
+    if (myGen === scrollGen) scrollToBottomPending = false;
+  }
+}
+
+// r7: replace-mode refresh for the cached-paint path — pulls the newest
+// page and overwrites the DOM + cache entry wholesale (loadChat
+// {replace:true}), so a stale cached paint is reconciled against fresh
+// server data instead of merely appended to. Same guards/throttle shape
+// as refreshThreadDelta; returns false (not a throw) when it cannot run
+// or the fetch fails, so init() can validate the painted thread.
+async function refreshThreadReplace(target) {
+  if (!sessionToken || streaming) return false;
+  if (String(target) !== String(currentChat)) return false;
+  const myGen = scrollGen;
+  try {
+    await loadChat(0, false, { replace: true });
+    return true;
+  } catch (e) {
     return false;
   } finally {
     if (myGen === scrollGen) scrollToBottomPending = false;
@@ -3462,7 +3704,15 @@ async function openThread(target, displayTitle) {
     // exactly where the cache ends instead of re-fetching from offset 0.
     if (painted > 0) chatOffset = Math.max(chatOffset, painted);
     await persistLastThread();
-    refreshThreadDelta(target).catch(function () {});
+    // r7: reconcile the cached paint against the server NOW (awaited, in
+    // parallel with init()'s list load) instead of a delta append: a
+    // replace refresh drops messages/threads the server no longer has.
+    // lastReplaceRefreshOk records the outcome for init()'s validation.
+    try {
+      lastReplaceRefreshOk = await refreshThreadReplace(target);
+    } catch (e) {
+      lastReplaceRefreshOk = false;
+    }
     // Typing-bubble fix round 2: if a reply is already generating in this
     // thread (e.g. sent from Telegram), show the typing bubble on open
     // instead of leaving the user staring at stale history.
@@ -4307,7 +4557,17 @@ async function tryReattachStreamInner() {
     }
   } catch (e) {}
   try {
-    const savedRaw = await cloudGet(streamKey(bot));
+    // r7: init() already batched this CloudStorage read with the
+    // last-thread read — reuse it instead of a second round-trip. The
+    // prefetch is consumed once and expires after 120 s, so a later
+    // re-attach (e.g. after backgrounding) re-reads live as before.
+    let savedRaw = null;
+    if (prefetchedStreamRaw && Date.now() - prefetchedStreamRaw.at < 120000) {
+      savedRaw = prefetchedStreamRaw.raw;
+    } else {
+      savedRaw = await cloudGet(streamKey(bot));
+    }
+    prefetchedStreamRaw = null;
     let saved = null;
     try { saved = savedRaw ? JSON.parse(savedRaw) : null; } catch (e) { saved = null; }
     if (!saved || !saved.stream_id) return false;
@@ -5118,6 +5378,78 @@ async function recoverPendingAdoption(chats) {
   } catch (e) { return null; }
 }
 
+// r7: instant paint from the durable cache — runs synchronously at the
+// start of init(), before any fetch or CloudStorage round-trip. Paints
+// the persisted thread list (if any) and, when the last-read thread has
+// persisted messages, the messages themselves, via the same renderers
+// the live paths use (renderThreadRows / renderCachedMessages), so the
+// rows and bubbles are identical to a fresh load. Returns the painted
+// thread target, or null when nothing was cached. The paint is
+// provisional: init()'s background refresh reconciles it against fresh
+// server data (replace mode) and validates it against the fresh list.
+// Cached messages are server-echoed history only (cacheThread is fed
+// solely by /tg-chat responses) — a failed send lives in the outbox and
+// renders from there as Failed + Retry via renderPendingForCurrentThread,
+// never as a sent message.
+function paintCachedBoot() {
+  pinToBottom = true;
+  scrollGen++;
+  try {
+    if (Array.isArray(cachedThreadsList) && cachedThreadsList.length > 0) {
+      firstPageChats = cachedThreadsList;
+      firstThreadTitle = threadTitleOf(cachedThreadsList[0]);
+      firstThreadTarget = threadTargetOf(cachedThreadsList[0]);
+      threadsOffset = cachedThreadsList.length;
+      const list = $("thread-list");
+      if (list) list.replaceChildren();
+      renderThreadRows(cachedThreadsList);
+      try { markOpenThread(); } catch (e) {}
+      const more = $("btn-more-threads");
+      if (more) more.hidden = !(threadsOffset < cachedThreadsTotal);
+      const empty = $("threads-empty");
+      if (empty) empty.hidden = true;
+      const loading = $("threads-loading");
+      if (loading) loading.hidden = true;
+    }
+  } catch (e) {}
+  let saved = null;
+  try { saved = readLastThreadSync(); } catch (e) { saved = null; }
+  if (saved && saved.target) {
+    const entry = getCachedThread(saved.target);
+    if (entry && Array.isArray(entry.messages) && entry.messages.length > 0) {
+      currentThreadTitle = (typeof saved.title === "string" && saved.title !== "") ? saved.title : saved.target;
+      const painted = renderCachedMessages(saved.target);
+      if (painted > 0) {
+        scrollToBottomPending = true;
+        showView("chat");
+        try { markOpenThread(); } catch (e) {}
+        return saved.target;
+      }
+    }
+  }
+  return null;
+}
+
+// r7: telegram-web-app.js loads async now (index.html), so window.Telegram
+// may not exist yet when this deferred script runs. Poll briefly for it
+// (initData present) instead of failing instantly; resolves immediately
+// when Telegram is already there (tests, fast loads). False after the
+// timeout means "not in Telegram" — init() then shows the error screen.
+function waitForTelegram(timeoutMs) {
+  const deadline = Date.now() + (typeof timeoutMs === "number" ? timeoutMs : 3000);
+  return new Promise(function (resolve) {
+    function check() {
+      try {
+        const tg = window.Telegram && window.Telegram.WebApp;
+        if (tg && typeof tg.initData === "string" && tg.initData !== "") return resolve(true);
+      } catch (e) {}
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(check, 50);
+    }
+    check();
+  });
+}
+
 async function init() {
   if (!document) return;
   bindEvents();
@@ -5125,10 +5457,22 @@ async function init() {
   try { await loadBotNames(); } catch (e) {}
   const params = new URLSearchParams(location.search);
   bot = params.get("bot");
-  const tg = window.Telegram && window.Telegram.WebApp;
+  // r7: instant paint from the durable cache, synchronously, before any
+  // fetch — threads list + last thread's messages. No network, no
+  // CloudStorage round-trip (localStorage mirror only). The background
+  // refresh below reconciles it against fresh data.
+  let bootTarget = null;
+  try { bootTarget = paintCachedBoot(); } catch (e) { bootTarget = null; }
+  // r7: telegram-web-app.js now loads async — wait for it briefly instead
+  // of failing instantly when it has not arrived yet.
+  let tg = window.Telegram && window.Telegram.WebApp;
   if (!tg || !tg.initData) {
-    showError("Open this chat from Telegram", "Use the Chat button in your bot DM...");
-    return;
+    const arrived = await waitForTelegram(3000);
+    tg = window.Telegram && window.Telegram.WebApp;
+    if (!arrived || !tg || !tg.initData) {
+      showError("Open this chat from Telegram", "Use the Chat button in your bot DM...");
+      return;
+    }
   }
   // Round A: native Telegram chrome (expand, no swipe-down-close,
   // header/background colours, platform + theme stamps, BackButton /
@@ -5146,57 +5490,157 @@ async function init() {
     showError("Couldn’t verify Telegram login", e && e.message ? e.message : String(e));
     return;
   }
+  // r7: batch the two CloudStorage reads on the critical path (last
+  // thread + saved stream record) in parallel; the stream record is
+  // reused by tryReattachStream instead of a second round-trip.
   let saved = null;
-  try { saved = await readLastThread(); } catch (e) { saved = null; }
-  let target = deepLinkTarget(location.search, tg.initDataUnsafe && tg.initDataUnsafe.start_param);
+  try { saved = await readLastThreadAndStream(); } catch (e) { saved = null; }
+  // The cloud record is authoritative over the local mirror the boot
+  // paint used; when there is no cloud record, the mirror still stands.
+  if (!saved) {
+    try { saved = readLastThreadSync(); } catch (e) { saved = null; }
+  }
+  const target = deepLinkTarget(location.search, tg.initDataUnsafe && tg.initDataUnsafe.start_param);
+  const restoreTarget = (typeof target === "string" && target !== "") ? target
+    : (saved && saved.target ? saved.target : bootTarget);
+  const restoreTitle = (typeof target === "string" && target !== "") ? null
+    : (saved && typeof saved.title === "string" && saved.title !== "" ? saved.title : null);
+  lastReplaceRefreshOk = null;
+  // r7: the restore target is known before the list loads, so the list
+  // and the thread history fetch IN PARALLEL instead of sequentially.
+  // The open is validated against the fresh list once both land (below).
+  const listP = loadThreads()
+    .then(function () { return { ok: true }; })
+    .catch(function (e) { return { ok: false, error: e }; });
+  let openP;
+  if (restoreTarget) {
+    openP = openThread(restoreTarget, restoreTitle)
+      .then(function () { return { ok: true }; })
+      .catch(function (e) { return { ok: false, error: e }; });
+  } else {
+    openP = Promise.resolve({ ok: false, error: null });
+  }
+  const settled = await Promise.all([listP, openP]);
+  const listOk = settled[0].ok;
+  let openedOk = settled[1].ok && currentChat != null && String(currentChat) !== "";
+  let failedTarget = settled[1].ok ? null : restoreTarget;
   try {
-    await loadThreads();
-    // Round B (New chat, urgent 2): recover a new-thread turn that
-    // finished while the app was closed BEFORE the restore pick —
-    // otherwise the pick falls back to the old/active thread and the
-    // new chat is lost. An explicit deep link still wins over recovery.
-    let recovered = null;
-    if (!target) {
-      try { recovered = await recoverPendingAdoption(firstPageChats); } catch (e) { recovered = null; }
-    }
-    // M1: the restore target comes ONLY from pickRestoreTarget, which
-    // validates saved/deep-link targets against the fresh list. The old
-    // fallback (resolveRestoreTarget) restored a saved target or
-    // chats[0] unvalidated whenever pick returned null — e.g. an empty
-    // list — which is how a stale target became currentChat.
-    const picked = recovered || pickRestoreTarget(target, saved, firstPageChats);
-    const resolved = picked ? picked.target : null;
-    const resolvedTitle = (picked && picked.title) ? picked.title : null;
-    if (resolved === null) {
-      showView("threads");
-      const title = $("thread-title");
-      if (title) title.textContent = "No chats yet";
-    } else {
-      try {
-        await openThread(resolved, resolvedTitle);
-      } catch (e) {
-        // Bug-1 fallback: re-run the restore priority without the failed
-        // target instead of jumping to chats[0] (firstThreadTarget), which
-        // may be the "Main chat" home thread. Never open home as default.
-        const retry = pickRestoreTarget(target, saved, firstPageChats, resolved);
-        const retryIsHome = !!retry && (isHomeThreadTitle(retry.title) ||
-          (retry.target === firstThreadTarget && isHomeThreadTitle(firstThreadTitle)));
-        if (retry && retry.target && retry.target !== resolved && !retryIsHome) {
-          try {
-            await openThread(retry.target, retry.title);
-          } catch (e2) {
-            showToast(e2 && e2.message ? e2.message : "Failed to load");
-          }
-        } else {
-          showToast(e && e.message ? e.message : "Failed to load");
+    if (listOk) {
+      // Round B (New chat, urgent 2): recover a new-thread turn that
+      // finished while the app was closed BEFORE the restore pick —
+      // otherwise the pick falls back to the old/active thread and the
+      // new chat is lost. An explicit deep link still wins over recovery.
+      let recovered = null;
+      if (!target) {
+        try { recovered = await recoverPendingAdoption(firstPageChats); } catch (e) { recovered = null; }
+      }
+      if (recovered && recovered.target && String(recovered.target) !== String(currentChat)) {
+        try {
+          await openThread(recovered.target, recovered.title);
+          openedOk = currentChat != null && String(currentChat) !== "";
+          if (!openedOk) failedTarget = recovered.target;
+        } catch (e) {
+          openedOk = false;
+          failedTarget = recovered.target;
+        }
+      }
+      // r7: validate the (possibly cached) paint against the fresh list.
+      // Only a cached paint can be stale here — a live open already
+      // proved the thread exists by fetching it. A cached thread is
+      // dropped only when BOTH the fresh first page lacks it AND its
+      // background replace refresh failed (a successful refresh proves
+      // the server still serves it — e.g. a page-2 thread the first page
+      // never lists). A dropped paint clears its durable copy and falls
+      // back to the validated restore pick below.
+      if (openedOk && bootTarget && String(currentChat) === String(bootTarget) && lastReplaceRefreshOk === false) {
+        const inList = firstPageChats.some(function (c) {
+          return !!c && (threadTargetOf(c) === currentChat ||
+            sameThreadTitle(threadTitleOf(c), currentThreadTitle || ""));
+        });
+        if (!inList && !isServerThreadUrl(currentChat)) {
+          failedTarget = currentChat;
+          try { removePersistedThread(currentChat); } catch (e) {}
+          openedOk = false;
+          currentChat = null;
         }
       }
     }
+    if (!openedOk) {
+      if (listOk) {
+        // M1: the restore target comes ONLY from pickRestoreTarget, which
+        // validates saved/deep-link targets against the fresh list. The
+        // old fallback (resolveRestoreTarget) restored a saved target or
+        // chats[0] unvalidated whenever pick returned null — e.g. an empty
+        // list — which is how a stale target became currentChat.
+        // r6 shape, preserved: this pick is the FIRST attempt when no
+        // parallel open ran (failedTarget null) — it may legitimately be
+        // the home/active thread when that is the only thread. It is the
+        // RETRY when a parallel open already failed (failedTarget set) —
+        // then the failed target is excluded and home is never the
+        // default fallback. A first pick that fails gets the same retry
+        // treatment in the catch below.
+        const picked = pickRestoreTarget(target, saved, firstPageChats, failedTarget);
+        const retry = picked ? picked.target : null;
+        const retryTitle = picked ? picked.title : null;
+        const isRetry = failedTarget != null && failedTarget !== "";
+        const retryIsHome = !!picked && (isHomeThreadTitle(retryTitle) ||
+          (retry === firstThreadTarget && isHomeThreadTitle(firstThreadTitle)));
+        if (retry && retry !== failedTarget && (!isRetry || !retryIsHome)) {
+          try {
+            await openThread(retry, retryTitle);
+            openedOk = currentChat != null && String(currentChat) !== "";
+          } catch (e2) {
+            if (!isRetry) {
+              // Bug-1 fallback: re-run the restore priority without the
+              // failed target instead of jumping to chats[0]
+              // (firstThreadTarget), which may be the "Main chat" home
+              // thread. Never open home as default.
+              const retry2 = pickRestoreTarget(target, saved, firstPageChats, retry);
+              const retry2IsHome = !!retry2 && (isHomeThreadTitle(retry2.title) ||
+                (retry2.target === firstThreadTarget && isHomeThreadTitle(firstThreadTitle)));
+              if (retry2 && retry2.target && retry2.target !== retry && !retry2IsHome) {
+                try {
+                  await openThread(retry2.target, retry2.title);
+                  openedOk = currentChat != null && String(currentChat) !== "";
+                } catch (e3) {
+                  showToast(e3 && e3.message ? e3.message : "Failed to load");
+                }
+              } else {
+                showToast(e2 && e2.message ? e2.message : "Failed to load");
+              }
+            } else {
+              showToast(e2 && e2.message ? e2.message : "Failed to load");
+            }
+          }
+        } else if (!currentChat) {
+          showView("threads");
+          const title = $("thread-title");
+          if (title) title.textContent = "No chats yet";
+        } else {
+          showToast((settled[1].error && settled[1].error.message) ? settled[1].error.message : "Failed to load");
+        }
+      } else if (bootTarget && currentChat) {
+        // List failed but the cached thread is on screen — keep it, don't
+        // blank the screen with an error. (r6 showed an error here
+        // because the open never ran; r7 already painted + opened.)
+        if (lastReplaceRefreshOk === false) showToast("Couldn't refresh chats — showing saved copy");
+      } else {
+        showError("Couldn't load chats", (settled[0].error && settled[0].error.message) ? settled[0].error.message : "Failed to load chats");
+      }
+    }
   } catch (e) {
-    showError("Couldn't load chats", (e && e.message) ? e.message : "Failed to load chats");
+    if (!openedOk && !currentChat) {
+      showError("Couldn't load chats", (e && e.message) ? e.message : "Failed to load chats");
+    }
   }
-  try { await tryReattachStream(); } catch (e) {}
-  try { checkApprovalsQuiet(); } catch (e) {}
+  // r7: stream re-attach + approvals run CONCURRENTLY, not sequentially
+  // after history paints — and neither blocks first paint (messages were
+  // already painted from cache, or by the parallel open above). Media
+  // still loads only on tap (loadMedia), never on boot.
+  await Promise.allSettled([
+    (async function () { try { await tryReattachStream(); } catch (e) {} })(),
+    (async function () { try { await checkApprovalsQuiet(); } catch (e) {} })()
+  ]);
   // Fold-in round, Bug 2: warm neighbour threads after init so the next chat switch is instant.
   try { prefetchNeighbours(saved && saved.target ? saved.target : null); } catch (e) {}
 }
@@ -5316,6 +5760,18 @@ const miniAppExports = {
   maybeShowChatEmpty: maybeShowChatEmpty,
   chatMessageMatches: chatMessageMatches,
   filterChatMessages: filterChatMessages,
+  // r7: durable-cache + parallel-init helpers, exposed for tests.
+  renderThreadRows: renderThreadRows,
+  paintCachedBoot: paintCachedBoot,
+  waitForTelegram: waitForTelegram,
+  readLastThreadAndStream: readLastThreadAndStream,
+  readLastThreadSync: readLastThreadSync,
+  refreshThreadReplace: refreshThreadReplace,
+  cacheThreadReplace: cacheThreadReplace,
+  loadPersistedCache: loadPersistedCache,
+  persistThreadEntry: persistThreadEntry,
+  persistThreadsList: persistThreadsList,
+  removePersistedThread: removePersistedThread,
   // Round B: re-auth helper, DOM dedup, stream reconnect — exposed for
   // tests.
   fetchWithReauth: fetchWithReauth,
