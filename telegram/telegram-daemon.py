@@ -193,6 +193,26 @@ OWNER_ID = int(os.environ["OWNER_ID"])
 POLL_TIMEOUT = int(os.environ.get("POLL_TIMEOUT", "30"))
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 STATUS_FILE = os.environ.get("STATUS_FILE", "status.json")
+TIMING_FILE = os.environ.get(
+    "TIMING_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(STATUS_FILE)),
+                 "timings.jsonl"))
+
+
+def _timing(stage, message_id=None, **kw):
+    """Append one per-message stage timestamp as JSONL (fix 5).
+
+    Stages: telegram_recv, daemon_ack, shim_start, composer_ready,
+    prompt_sent, first_delta, reply_complete, telegram_sent,
+    restart, watchdog. Never raises; no message text is recorded."""
+    try:
+        rec = {"ts": time.time(), "stage": stage,
+               "message_id": message_id}
+        rec.update(kw)
+        with open(TIMING_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 SPEAK_SCRIPT = os.environ.get(
     "SPEAK_SCRIPT",
@@ -202,112 +222,6 @@ SPEAK_TIMEOUT = int(os.environ.get("SPEAK_TIMEOUT", "240"))
 VOICE_MAX_CHARS = int(os.environ.get("VOICE_MAX_CHARS", "1500"))
 MUSE_IDLE_TIMEOUT = int(os.environ.get("MUSE_IDLE_TIMEOUT", "600"))
 DM_BATCH_MAX = max(1, int(os.environ.get("DM_BATCH_MAX", "8")))
-
-# --- Native-intake pilot (env-gated, default off) -------------------------
-# This daemon file is shared by several bots; only a bot whose env sets
-# NATIVE_INTAKE=1 (plus NATIVE_TARGET_BOT and the NATIVE_A2A_* settings
-# read by native_intake.NativeConfig.from_env) ever loads the sibling
-# native_intake module. Any failure here leaves the browser path exactly
-# as before; rollback is NATIVE_INTAKE=0 plus a daemon restart.
-_NATIVE_LOCK = threading.Lock()
-_NATIVE_STATE = {"tried": False, "intake": None, "mod": None, "target": ""}
-
-
-def _native_intake():
-    """Return (intake, module, target_bot) or (None, None, "") if off/unusable."""
-    with _NATIVE_LOCK:
-        if _NATIVE_STATE["tried"]:
-            return (_NATIVE_STATE["intake"], _NATIVE_STATE["mod"],
-                    _NATIVE_STATE["target"])
-        _NATIVE_STATE["tried"] = True
-        try:
-            if os.environ.get("NATIVE_INTAKE", "").strip().lower() not in (
-                    "1", "true", "yes", "on"):
-                return None, None, ""
-            target = os.environ.get("NATIVE_TARGET_BOT", "").strip()
-            if not target:
-                log.warning("native intake on but NATIVE_TARGET_BOT empty; browser path")
-                return None, None, ""
-            import native_intake as _ni
-            cfg = _ni.NativeConfig.from_env()
-            if not cfg.native_intake:
-                return None, None, ""
-            _NATIVE_STATE.update(intake=_ni.NativeIntake(cfg), mod=_ni,
-                                 target=target)
-            log.info("native intake enabled (target=%s timeout=%ss)",
-                     target, cfg.timeout_s)
-        except Exception:
-            log.exception("native intake init failed; browser path")
-            _NATIVE_STATE.update(intake=None, mod=None, target="")
-        return (_NATIVE_STATE["intake"], _NATIVE_STATE["mod"],
-                _NATIVE_STATE["target"])
-
-
-def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
-                    batch_offset, prompts, received_at, ack_at,
-                    first_update_id):
-    """Try the native path for one text turn.
-
-    Returns dict: action "native" (bubbles ready), "already" (delivered
-    earlier; caller advances offsets, sends nothing), or "browser"
-    (caller runs the existing browser turn; published=True means a
-    native task may still land late, so check_late before sending).
-    Never raises.
-    """
-    out = {"action": "browser", "bubbles": None, "task_id": None,
-           "intake": None, "published": False}
-    if voice_once or new_thread or chat is not None:
-        return out
-    intake, mod, target = _native_intake()
-    if intake is None:
-        return out
-    out["intake"] = intake
-    if first_update_id is None:
-        first_update_id = batch_offset - len(prompts)
-    try:
-        task_id = mod.task_id_for(target, chat_id, first_update_id)
-    except Exception:
-        log.exception("native intake: task_id_for failed; browser path")
-        return out
-    out["task_id"] = task_id
-    try:
-        if intake.was_delivered(task_id):
-            out["action"] = "already"
-            return out
-    except Exception:
-        log.exception("native intake: was_delivered failed; browser path")
-        return out
-
-    def _typing():
-        try:
-            tg_call("sendChatAction",
-                    {"chat_id": chat_id, "action": "typing"}, timeout=15)
-        except Exception:
-            pass
-
-    try:
-        result = intake.run(task_id, mod.NativeIntake.build_prompt("", prompt),
-                            typing_cb=_typing,
-                            recv_at=received_at or None,
-                            ack_at=ack_at or None) or {}
-    except Exception:
-        # run() may have published before raising; a late check is a
-        # harmless read, so treat the task as published.
-        log.exception("native intake: run raised for %s; browser path", task_id)
-        out["published"] = True
-        return out
-    reason = result.get("reason") or ""
-    if result.get("path") == "native" and result.get("reply"):
-        out.update(action="native", bubbles=[result["reply"]], published=True)
-        log.info("native intake: reply via native path (%s)", task_id)
-    elif reason == "already-delivered":
-        out["action"] = "already"
-    else:
-        out["published"] = reason not in (
-            "native-disabled", "publish-failed", "already-delivered")
-        log.info("native intake: fallback to browser (%s, %s)", task_id, reason)
-    return out
-
 INBOUND_REACTION = "👀"
 _MUSE_STATUS = {"ok": True, "error": None, "error_at": 0, "success_at": 0}
 _POLL_STATUS = {"ok": True, "at": 0, "pending": 0}
@@ -829,7 +743,7 @@ def muse_send(prompt, new_thread=False, chat=None, files=None, state=None):
         payload["chat"] = chat
     if files:
         payload["files"] = files
-    data = muse_post("/muse/send", payload, timeout=60)
+    data = muse_post("/muse/send", payload, timeout=180)
     if state is not None:
         state["browser_state"] = "up"
     return data
@@ -1835,9 +1749,10 @@ def write_status(state):
     """Write the status consumed by the health-watch script."""
     try:
         try:
-            h = muse_health(timeout=5)
+            h = muse_health(timeout=15)
             shim = {k: bool(h.get(k)) for k in
                     ("browserRunning", "loggedIn", "composerReady")}
+            shim["authState"] = h.get("authState")
         except Exception:
             shim = {"browserRunning": False, "loggedIn": False,
                     "composerReady": False, "error": "health failed"}
@@ -1846,7 +1761,11 @@ def write_status(state):
         # browser that is UP but logged out, means turns cannot succeed.
         # A browser that is merely idle-down is fine — it cold-starts on
         # the next turn — so that alone does not fail muse_ok.
-        shim_ok = ("error" not in shim) and (not shim["browserRunning"] or shim["loggedIn"])
+        # Composer checked too: browser up + logged in + composer never
+        # renders is a wedged tab, not healthy. Idle-down stays fine.
+        shim_ok = ("error" not in shim) and (
+            not shim["browserRunning"]
+            or (shim["loggedIn"] and shim["composerReady"]))
         muse_ok = bool(_MUSE_STATUS["ok"] and shim_ok)
         status = {
             "bot": BOT_USERNAME,
@@ -3182,8 +3101,7 @@ def queued_prompt_batch(updates, current_index, chat_id):
 
 
 def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
-                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0, batch_offsets=None,
-                      first_update_id=None):
+                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0, batch_offsets=None):
     """Finish a text turn outside the poll loop so commands stay responsive.
 
     received_at/ack_at (epoch seconds, 0 = unknown) are for the P1 latency
@@ -3193,61 +3111,23 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     """
     turn_token = uuid.uuid4().hex[:12]
     muse_ok = False
-    native_path = False
-    nat = _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
-                          batch_offset, prompts, received_at, ack_at,
-                          first_update_id)
-    if nat["action"] == "already":
-        # Redelivery of a turn whose native reply was already sent:
-        # advance offsets, send nothing (never duplicate).
-        log.info("native intake: %s already delivered; skipping resend",
-                 nat["task_id"])
-        _mark_offsets_done(
-            state, batch_offsets if batch_offsets is not None
-            else range(batch_offset - len(prompts) + 1, batch_offset + 1))
-        return
-    if nat["action"] == "native":
-        bubbles = nat["bubbles"]
-        muse_ok = True
-        native_path = True
-    else:
-        try:
-            bubbles, completed = muse_turn_bubbles(
-                prompt,
-                new_thread=new_thread,
-                chat=chat,
-                state=state,
-                chat_id=chat_id,
-                turn_token=turn_token,
-            )
-            muse_ok = completed
-        except Exception as e:
-            log.error("MUSE_MCP call failed: %s", e)
-            if _relay_pending_turn_matches(state, chat_id, turn_token):
-                bubbles = []
-                log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
-            else:
-                bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
-        if nat["published"] and nat["intake"] is not None and nat["task_id"]:
-            # First reply wins: one late check before the browser reply
-            # is sent; a landed native reply replaces it.
-            try:
-                late = nat["intake"].check_late(nat["task_id"])
-            except Exception:
-                log.exception("native intake: check_late failed for %s",
-                              nat["task_id"])
-                late = None
-            if late:
-                log.info("native intake: late native reply won (%s)",
-                         nat["task_id"])
-                bubbles = [late]
-                muse_ok = True
-                native_path = True
-                try:
-                    nat["intake"].mark_delivered(nat["task_id"])
-                except Exception:
-                    log.exception("native intake: mark_delivered failed for %s",
-                                  nat["task_id"])
+    try:
+        bubbles, completed = muse_turn_bubbles(
+            prompt,
+            new_thread=new_thread,
+            chat=chat,
+            state=state,
+            chat_id=chat_id,
+            turn_token=turn_token,
+        )
+        muse_ok = completed
+    except Exception as e:
+        log.error("MUSE_MCP call failed: %s", e)
+        if _relay_pending_turn_matches(state, chat_id, turn_token):
+            bubbles = []
+            log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
+        else:
+            bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
     try:
         delivered = send_muse_bubbles(chat_id, bubbles, message_id)
         reply = "\n\n".join(delivered)
@@ -3267,21 +3147,13 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
                 _mark_offsets_done(state, batch_offsets)
             else:
                 _mark_offsets_done(state, range(batch_offset - len(prompts) + 1, batch_offset + 1))
-        if muse_ok and not native_path:
+        if muse_ok:
             maybe_send_new_media(chat_id, state, chat_target=chat)
         if delivered:
             maybe_send_voice(chat_id, reply, state, voice_once=voice_once)
-            if not native_path:
-                check_approval_note(chat_id)
+            check_approval_note(chat_id)
         else:
-            if not native_path:
-                check_approval_note(chat_id)
-            if native_path:
-                # Known edge: intake marked the task delivered
-                # before this Telegram send; offsets stay put
-                # but redelivery dedup will skip the resend.
-                log.error("native intake: Telegram send failed "
-                          "for %s; reply may be lost", nat["task_id"])
+            check_approval_note(chat_id)
             log.warning("Text turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
                         chat_id)
         latency = ""
@@ -3718,6 +3590,9 @@ def main():
                     )
                     send_reply(chat_id, ack)
                     ack_at = time.time()
+                    _timing("telegram_recv", message_id, at=received_at)
+                    _timing("daemon_ack", message_id, at=ack_at,
+                            batched=len(prompts))
                     tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
                 except Exception as e:
                     log.warning("prompt acknowledgement/typing failed: %s", e)
@@ -3736,7 +3611,6 @@ def main():
                     voice_once, new_thread, chat, state,
                     received_at, ack_at,
                     batch_offsets=batch_offsets,
-                    first_update_id=batch[0][0] - 1,
                 )
                 fut._tg_chat_id = chat_id  # D5: lets _turn_done_callback tell the user on worker death
                 fut.add_done_callback(_turn_done_callback)

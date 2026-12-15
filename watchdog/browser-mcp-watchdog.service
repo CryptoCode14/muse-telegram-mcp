@@ -1,0 +1,7 @@
+[Unit]
+Description=Browser-MCP self-healing watchdog (one check cycle)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/watchdog/browser_mcp_watchdog.py --config /path/to/browser-mcp-watchdog.json --once

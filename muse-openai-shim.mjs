@@ -476,7 +476,15 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         let st = { browserRunning: false, loggedIn: false }
         try { st = await driver.status() } catch {}
         res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
-        return res.end(JSON.stringify({ ok: true, ...st, models: MODEL_IDS }))
+        return res.end(JSON.stringify({ ok: true, shimAgeS: Math.round(process.uptime()), ...st, models: MODEL_IDS }))
+      }
+
+      if (req.method === 'POST' && url === '/v1/muse/recover') {
+        // Wedged-tab/renderer recycle: reload, then relaunch preserving
+        // the profile; escalate only a real auth failure after relaunch.
+        const st = await driver.recover()
+        res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
+        return res.end(JSON.stringify(st))
       }
 
       if (req.method === 'GET' && url === '/v1/models') {

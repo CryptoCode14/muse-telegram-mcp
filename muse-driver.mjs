@@ -455,16 +455,38 @@ class MuseDriver {
           return { status: 0, ok: false, error: String(e) }
         }
       })
+      // 2026-12-15: a single definitive not-ok probe during a cold /
+      // contended page load reported "not logged in" for a session that
+      // was in fact valid (loggedIn:true minutes later, no re-login).
+      // Re-probe once after a short settle before declaring logout.
+      if (r && r.status !== 0 && !r.ok) {
+        await sleep(3000)
+        const r2 = await p.evaluate(async () => {
+          try {
+            const res = await fetch('/api/auth/check', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+              credentials: 'same-origin',
+            })
+            const j = await res.json().catch(() => null)
+            return { status: res.status, ok: !!(j && j.ok), viewerId: (j && j.viewer_id) || null }
+          } catch (e) {
+            return { status: 0, ok: false, error: String(e) }
+          }
+        }).catch(() => null)
+        if (r2 && (r2.ok || r2.status === 0)) return r2
+      }
       return r
     } catch (e) {
       return { status: 0, ok: false, error: String(e) }
     }
   }
 
-  async hasComposer() {
+  async hasComposer(timeoutMs = 8000) {
     const p = await this.requirePage()
     try {
-      await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: 8000 })
+      await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
       return true
     } catch {
       return false
@@ -474,19 +496,72 @@ class MuseDriver {
   async status() {
     const running = this.isRunning()
     const url = running ? this.page.url() : null
+    const shimAgeS = Math.round(process.uptime())
     if (!running) {
-      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
+      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, authState: 'browser_down', sidebarReady: false, shimAgeS, profileDir: PROFILE_DIR, headless: HEADLESS }
     }
     const auth = await this.checkAuth()
-    const composerReady = await this.hasComposer()
+    const composerReady = await this.hasComposer(2500)
+    // Auth vs DOM: a sidebar/composer miss is NEVER a logout verdict.
+    // authState distinguishes a real auth failure (auth endpoint says
+    // not-ok) from a DOM that has not rendered and from a probe error
+    // (endpoint unreachable / renderer wedged), so callers escalate a
+    // real logout only on auth_failed after a relaunch (see recover()).
+    let authState
+    if (auth.ok) authState = composerReady ? 'ok' : 'dom_not_ready'
+    else if (auth.status === 0 || auth.error) authState = 'probe_error'
+    else authState = 'auth_failed'
+    let sidebarReady = false
+    try {
+      sidebarReady = (await this.page.locator(SELECTORS.editor).count()) > 0
+    } catch { sidebarReady = false }
     return {
       browserRunning: true,
       url,
       loggedIn: auth.ok,
       viewerId: auth.viewerId || null,
       composerReady,
+      authState,
+      sidebarReady,
+      shimAgeS,
       profileDir: PROFILE_DIR,
       headless: HEADLESS,
+    }
+  }
+
+  /** Recover a wedged tab/renderer without losing the profile/session.
+   *  Step 1: reload the page. Step 2 (only if still bad and this driver
+   *  owns the browser, never a CDP-attached user browser): close and
+   *  relaunch against the same persistent profile. Escalate a real
+   *  logout only when the auth check still fails after relaunch. */
+  async recover() {
+    const before = await this.status().catch(() => null)
+    if (before && before.loggedIn && before.composerReady) {
+      return { ...before, recovered: true, action: 'none', escalate: false }
+    }
+    try {
+      if (this.page) await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
+    } catch {}
+    let st = await this.status().catch(() => null)
+    if (st && st.loggedIn && st.composerReady) {
+      return { ...st, recovered: true, action: 'reload', escalate: false }
+    }
+    if (!this.browser) {
+      // Own browser: clean tab/browser recycle, profile preserved.
+      // Sent-prompt digests survive close() by design (idle-close rule).
+      await this.close().catch(() => {})
+      await this.gotoApp().catch(() => {})
+      st = await this.status().catch(() => null)
+      if (st && st.loggedIn && st.composerReady) {
+        return { ...st, recovered: true, action: 'relaunch', escalate: false }
+      }
+    }
+    st = st || (await this.status().catch(() => ({})))
+    return {
+      ...st,
+      recovered: false,
+      action: this.browser ? 'reload_only_cdp_attached' : 'relaunch_failed',
+      escalate: st.authState === 'auth_failed',
     }
   }
 
