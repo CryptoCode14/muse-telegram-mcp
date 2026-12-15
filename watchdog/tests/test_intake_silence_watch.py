@@ -43,8 +43,8 @@ class TestDaemonCheck(unittest.TestCase):
         w.subprocess.run = self.orig_run
 
     def _write(self, **kw):
-        d = {"last_poll_at": self.now - 20, "last_poll_ok": True,
-             "pending_updates": 0}
+        d = {"ts": self.now, "last_poll_at": self.now - 20,
+             "last_poll_ok": True, "pending_updates": 0}
         d.update(kw)
         json.dump(d, open(self.status, "w"))
 
@@ -56,6 +56,18 @@ class TestDaemonCheck(unittest.TestCase):
         self._write(last_poll_at=self.now - 400)
         reasons = w.check_daemon("testbot", self.now)
         self.assertTrue(any("400s old" in r for r in reasons), reasons)
+
+    def test_unset_poll_fresh_status_clean(self):
+        # Daemon just (re)started: last_poll_at=0 until first poll.
+        # Must not report the raw epoch as the age (2026-12-15 bug).
+        self._write(last_poll_at=0)
+        self.assertEqual(w.check_daemon("testbot", self.now), [])
+
+    def test_unset_poll_stale_status_flagged_with_real_age(self):
+        self._write(last_poll_at=0, ts=self.now - 400)
+        reasons = w.check_daemon("testbot", self.now)
+        self.assertTrue(any("not polled yet" in r and "400s" in r
+                            for r in reasons), reasons)
 
     def test_poll_ok_false_flagged(self):
         self._write(last_poll_ok=False)
@@ -104,6 +116,14 @@ class TestFallbackMarker(unittest.TestCase):
         reason, watching = w.check_fallback_marker("testbot", self.now)
         self.assertIn("42 failures", reason)
         self.assertIn("NATS connect fail", reason)
+        self.assertTrue(watching)
+
+    def test_unset_first_seen_uses_mtime_no_epoch_age(self):
+        p = os.path.join(self.tmp, "testbot-nats-fallback.json")
+        with open(p, "w") as fh:
+            json.dump({"first_seen": 0, "count": 1, "error": "boom"}, fh)
+        reason, watching = w.check_fallback_marker("testbot", self.now)
+        self.assertIsNone(reason)
         self.assertTrue(watching)
 
     def test_absent_clean(self):

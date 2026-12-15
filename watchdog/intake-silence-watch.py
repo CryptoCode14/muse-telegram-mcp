@@ -154,6 +154,37 @@ def send_alert(bot, signal, reason, dry_run):
     return ok_all
 
 
+def _positive_epoch(value):
+    """Epoch seconds from a status/marker field, or None if unset.
+
+    Daemons write last_poll_at=0 until their first poll completes
+    (e.g. right after a restart, while the browser baseline runs).
+    0/missing means "not yet", never "polled at the epoch" - treating
+    it as a timestamp makes the age the raw current epoch and fires
+    a false silence alert for every bot on every restart.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value > 0 else None
+
+
+def _service_start_epoch(svc):
+    """systemd ActiveEnterTimestamp for svc as epoch seconds, or None."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "show", svc, "-p", "ActiveEnterTimestamp",
+             "--value"], capture_output=True, text=True, timeout=10)
+        text = (getattr(proc, "stdout", "") or "").strip()
+        if not text or text in ("n/a", "0"):
+            return None
+        from datetime import datetime, timezone
+        return datetime.strptime(
+            text, "%a %Y-%m-%d %H:%M:%S %Z").replace(
+                tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
 def check_daemon(bot, now):
     """Telegram-daemon silence for one bot. Returns a list of reasons."""
     svc, status_path = DAEMONS[bot]
@@ -165,12 +196,33 @@ def check_daemon(bot, now):
         reasons.append(f"daemon status file {status_path} unreadable: {exc}")
         status = {}
     if status:
-        last_poll = status.get("last_poll_at") or 0
-        age = now - last_poll
-        if age > DAEMON_POLL_STALE_SECONDS:
-            reasons.append(
-                f"telegram daemon last_poll_at is {int(age)}s old "
-                f"(>{DAEMON_POLL_STALE_SECONDS // 60} min; polls every 30s)")
+        last_poll = _positive_epoch(status.get("last_poll_at"))
+        if last_poll is not None:
+            age = now - last_poll
+            if age > DAEMON_POLL_STALE_SECONDS:
+                reasons.append(
+                    f"telegram daemon last_poll_at is {int(age)}s old "
+                    f"(>{DAEMON_POLL_STALE_SECONDS // 60} min; "
+                    f"polls every 30s)")
+        else:
+            # No poll yet since (re)start. Only alert once the daemon
+            # has had the full stale window to make its first poll,
+            # measured from service start (status ts / file mtime as
+            # fallback) - never from epoch 0.
+            since = _service_start_epoch(svc)
+            if since is None:
+                since = _positive_epoch(status.get("ts"))
+            if since is None:
+                try:
+                    since = os.path.getmtime(status_path)
+                except Exception:
+                    since = None
+            if since is not None and now - since > DAEMON_POLL_STALE_SECONDS:
+                reasons.append(
+                    f"telegram daemon has not polled yet "
+                    f"(last_poll_at unset) {int(now - since)}s after "
+                    f"start (>{DAEMON_POLL_STALE_SECONDS // 60} min; "
+                    f"polls every 30s)")
         if status.get("last_poll_ok") is False:
             reasons.append("telegram daemon last_poll_ok is false")
         pending = status.get("pending_updates")
@@ -199,7 +251,14 @@ def check_fallback_marker(bot, now):
         return None, False
     if not isinstance(marker, dict):
         return None, False
-    first_seen = marker.get("first_seen") or 0
+    first_seen = _positive_epoch(marker.get("first_seen"))
+    if first_seen is None:
+        # Same unset-epoch guard as last_poll_at: fall back to the
+        # marker file's mtime instead of reporting the raw epoch.
+        try:
+            first_seen = os.path.getmtime(path)
+        except Exception:
+            return None, True
     age = now - first_seen
     count = marker.get("count", 1)
     err = (marker.get("error") or "nats-fetch-failed")[:200]
