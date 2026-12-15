@@ -523,7 +523,7 @@ function stripRelativeTimeSuffix(raw) {
   // the sidebar renders them, and a real title could end in a date.
   let t = String(raw == null ? "" : raw);
   for (let i = 0; i < 3; i++) {
-    const next = t.replace(/(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i, "").trim();
+    const next = t.replace(/(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i, "").trim();
     if (next === t) break;
     t = next;
   }
@@ -1014,7 +1014,14 @@ function mergeMessagesByKey(existing, incoming) {
     // Round B: trimmed, like dedupeAgainstDom and pendingEchoed — a
     // trailing-whitespace variant of a message already held is the same
     // message, not a second copy.
-    return role + "\u0000" + text.trim();
+    // r4: two genuinely distinct messages can share role+text ("ok"
+    // twice), and server messages carry no key, so a bare text sig
+    // collapses real repeats. Include the server timestamp when
+    // present, so only same-time repeats collapse. Messages without
+    // ts keep the old behaviour (dedupeAgainstDom shares the same
+    // limitation — it reads sigs off DOM nodes, which carry no ts).
+    const ts = m && m.ts != null ? String(m.ts) : "";
+    return role + "\u0000" + text.trim() + "\u0000" + ts;
   }
   for (let i = 0; i < base.length; i++) {
     const m = base[i];
@@ -1040,7 +1047,7 @@ const THREAD_CACHE_TTL_MS = 30 * 60 * 1000;
 // Fold-in round, Bug 2: writes a fetched page into the per-thread cache
 // so a later switch can render instantly without touching the network.
 function cacheThread(target, messages, data) {
-  const k = String(target);
+  const k = threadCacheKey(target, data);
   let entry = threadCache[k];
   if (!entry) {
     entry = { messages: [], count: null, atTop: false, threadUrl: null, updatedAt: 0 };
@@ -1048,6 +1055,12 @@ function cacheThread(target, messages, data) {
   }
   const res = mergeMessagesByKey(entry.messages, messages);
   entry.messages = res.merged;
+  // r4: remember the bare-title target this thread was opened under, so
+  // resolveCachedThread can find this URL-keyed entry from a bare title
+  // (the key itself is a URL, which a title can never equal).
+  if (typeof target === "string" && target.indexOf("://") === -1 && !target.startsWith("http")) {
+    entry.title = target;
+  }
   if (data && typeof data === "object") {
     if (typeof data.count === "number") entry.count = data.count;
     // Monotonic: once the beginning is reached it stays reached — a later
@@ -1056,6 +1069,27 @@ function cacheThread(target, messages, data) {
     if (typeof data.threadUrl === "string" && data.threadUrl !== "") entry.threadUrl = data.threadUrl;
   }
   entry.updatedAt = Date.now();
+  // Bridge Fix 1: drop any other keyed entry for this same threadUrl, so a
+  // stale title-keyed copy cannot diverge from the URL-keyed one.
+  if (entry.threadUrl) {
+    for (const key in threadCache) {
+      if (key === k) continue;
+      const other = threadCache[key];
+      if (other && typeof other.threadUrl === "string" && other.threadUrl !== "" && other.threadUrl === entry.threadUrl) {
+        delete threadCache[key];
+        try { removePersistedThread(key); } catch (e) {}
+      }
+    }
+  }
+  // r4: also drop the copy previously cached under this same thread's
+  // bare-title target (cached before its URL was known) — the URL-keyed
+  // loop above cannot see it, because its threadUrl is still null, so
+  // without this the stale title-keyed copy survives and direct
+  // getCachedThread(target) keeps returning it instead of this entry.
+  if (entry.threadUrl && String(target) !== k && threadCache[String(target)]) {
+    delete threadCache[String(target)];
+    try { removePersistedThread(String(target)); } catch (e) {}
+  }
   // r7: write-through to the durable cache so the next open paints instantly.
   try { persistThreadEntry(k, entry); } catch (e) {}
   while (Object.keys(threadCache).length > THREAD_CACHE_MAX) {
@@ -1078,13 +1112,51 @@ function cacheThread(target, messages, data) {
 }
 
 // Fold-in round, Bug 2: cache lookup used by the instant-switch path.
+// Bridge Fix 1: key the cache by the server-issued threadUrl when known,
+// so two chats with the same title can no longer collide. Falls back to
+// the target (title) only when no URL exists.
+function threadCacheKey(target, data) {
+  if (data && typeof data === "object" && typeof data.threadUrl === "string" && data.threadUrl !== "") {
+    return data.threadUrl;
+  }
+  return String(target);
+}
+
 function getCachedThread(target) {
   const key = String(target);
-  const entry = threadCache[key];
+  let entry = threadCache[key];
+  // Bridge Fix 1: a URL-shaped target also matches an entry stored under
+  // its bare title before the URL was known.
+  if (!entry && (key.startsWith("http") || key.indexOf("://") !== -1)) {
+    for (const k in threadCache) {
+      const cand = threadCache[k];
+      if (cand && typeof cand.threadUrl === "string" && cand.threadUrl !== "" && cand.threadUrl === key) {
+        entry = cand;
+        break;
+      }
+    }
+  }
   if (!entry) return null;
   if (Date.now() - entry.updatedAt > THREAD_CACHE_TTL_MS) {
     delete threadCache[key];
+    try { removePersistedThread(key); } catch (e) {}
+    if (entry.threadUrl) {
+      for (const k in threadCache) {
+        const cand = threadCache[k];
+        if (k !== key && cand && typeof cand.threadUrl === "string" && cand.threadUrl !== "" && cand.threadUrl === entry.threadUrl) {
+          delete threadCache[k];
+          try { removePersistedThread(k); } catch (e) {}
+        }
+      }
+    }
     return null;
+  }
+  // Bridge Fix 1: never return an entry whose threadUrl differs from a
+  // URL-shaped target — that would be another thread's messages.
+  if (key.startsWith("http") || key.indexOf("://") !== -1) {
+    if (typeof entry.threadUrl === "string" && entry.threadUrl !== "" && entry.threadUrl !== key) {
+      return null;
+    }
   }
   return entry;
 }
@@ -1115,7 +1187,7 @@ function isCacheComplete(entry) {
 //    (and opens the validated fallback) when the fresh list + a failed
 //    refresh both say the thread is gone — a deleted/adopted thread is
 //    never resurrected.
-const PERSIST_CACHE_VERSION = 1;
+const PERSIST_CACHE_VERSION = 2;
 const PERSIST_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PERSIST_CACHE_MAX_MESSAGES = 100; // newest 100 per thread on disk; memory keeps the rest
 let cachedThreadsList = null; // last persisted first-page list, if any
@@ -1155,7 +1227,7 @@ function persistThreadEntry(target, entry) {
   const msgs = entry.messages.slice(-PERSIST_CACHE_MAX_MESSAGES);
   lsSetSafe(persistThreadKey(b, target), JSON.stringify({
     v: PERSIST_CACHE_VERSION, bot: b, target: String(target),
-    messages: msgs, count: entry.count, atTop: entry.atTop,
+    messages: msgs, count: entry.count, atTop: entry.atTop, title: entry.title || null,
     threadUrl: entry.threadUrl || null, savedAt: Date.now()
   }));
 }
@@ -1208,7 +1280,7 @@ function loadPersistedCache() {
             Date.now() - parsed.savedAt > PERSIST_CACHE_TTL_MS) continue;
         const entry = {
           messages: parsed.messages, count: parsed.count, atTop: parsed.atTop === true,
-          threadUrl: parsed.threadUrl || null, updatedAt: parsed.savedAt
+          threadUrl: parsed.threadUrl || null, updatedAt: parsed.savedAt, title: parsed.title || null
         };
         threadCache[String(parsed.target)] = entry;
         loaded.push({ target: String(parsed.target), at: parsed.savedAt });
@@ -1226,15 +1298,35 @@ function loadPersistedCache() {
 // merge would keep messages the server no longer returns, so a deleted
 // message — or a whole stale thread — could survive the refresh.
 function cacheThreadReplace(target, messages, data) {
-  const k = String(target);
+  const k = threadCacheKey(target, data);
   const res = mergeMessagesByKey([], Array.isArray(messages) ? messages : []);
   const entry = {
     messages: res.merged, count: null, atTop: false, threadUrl: null, updatedAt: Date.now()
   };
+  // r4: same bare-title recording as cacheThread (see there).
+  if (typeof target === "string" && target.indexOf("://") === -1 && !target.startsWith("http")) {
+    entry.title = target;
+  }
   if (data && typeof data === "object") {
     if (typeof data.count === "number") entry.count = data.count;
     if (data.atTop === true) entry.atTop = true;
     if (typeof data.threadUrl === "string" && data.threadUrl !== "") entry.threadUrl = data.threadUrl;
+  }
+  // r4: same stale bare-title-copy drop as cacheThread (see there).
+  if (entry.threadUrl && String(target) !== k && threadCache[String(target)]) {
+    delete threadCache[String(target)];
+    try { removePersistedThread(String(target)); } catch (e) {}
+  }
+  // Bridge Fix 1: same stale-title-key cleanup as cacheThread.
+  if (entry.threadUrl) {
+    for (const key in threadCache) {
+      if (key === k) continue;
+      const other = threadCache[key];
+      if (other && typeof other.threadUrl === "string" && other.threadUrl !== "" && other.threadUrl === entry.threadUrl) {
+        delete threadCache[key];
+        try { removePersistedThread(key); } catch (e) {}
+      }
+    }
   }
   threadCache[k] = entry;
   persistThreadEntry(k, entry);
@@ -1252,7 +1344,9 @@ function renderCachedMessages(target) {
   // so the rejoin can run concurrently with the background refresh.
   lastChatData = { messages: entry.messages, count: entry.count, atTop: entry.atTop, threadUrl: entry.threadUrl || "" };
   currentChat = target;
-  if (!currentThreadTitle) currentThreadTitle = String(target);
+  // Bridge Fix 1: never set the title from a bare target (title display is
+  // openThread's job); adopt the entry's server-issued URL instead.
+  if (entry.threadUrl && entry.threadUrl !== "") currentThreadUrl = entry.threadUrl;
   const title = $("thread-title");
   if (title) title.textContent = currentThreadTitle;
   const container = $("messages");
@@ -3342,6 +3436,8 @@ async function loadChat(offset, prepend, opts) {
   if (currentChat == null || String(currentChat) === "") {
     throw new Error("No chat selected");
   }
+  const requestedChat = currentChat;
+  const myGen = scrollGen;
   const delta = !!(opts && opts.delta === true);
   const params = new URLSearchParams();
   params.set("token", sessionToken);
@@ -3360,16 +3456,20 @@ async function loadChat(offset, prepend, opts) {
   } catch (e) {
     // Round A: a failed history load is an inline, retryable error in
     // the chat — not a blank screen plus a toast.
+    if (String(requestedChat) !== String(currentChat) || myGen !== scrollGen) return null;
     if (!prepend && !delta) showChatInlineError(e && e.message ? e.message : "Network error");
     throw e;
   }
+  if (String(requestedChat) !== String(currentChat) || myGen !== scrollGen) return null;
   if (!res.ok) {
     let msg = res.statusText || ("HTTP " + res.status);
     try { const j = await res.json(); msg = errMsg(j, msg); } catch (e) {}
+    if (String(requestedChat) !== String(currentChat) || myGen !== scrollGen) return null;
     if (!prepend && !delta) showChatInlineError(msg);
     throw new Error(msg);
   }
   const data = await res.json();
+  if (String(requestedChat) !== String(currentChat) || myGen !== scrollGen) return null;
   // Round A: the data arrived — the loading skeleton / stale empty /
   // stale inline error all come off before the real messages paint.
   if (!prepend) { try { clearChatOverlays(); } catch (e) {} }
@@ -3519,6 +3619,7 @@ async function refreshThreadDelta(target) {
   const myGen = scrollGen;
   try {
     await loadChat(0, false, { delta: true });
+    if (myGen !== scrollGen || String(target) !== String(currentChat)) return false;
     return true;
   } catch (e) {
     showToast(e && e.message ? e.message : "Failed to refresh");
@@ -3540,6 +3641,7 @@ async function refreshThreadReplace(target) {
   const myGen = scrollGen;
   try {
     await loadChat(0, false, { replace: true });
+    if (myGen !== scrollGen || String(target) !== String(currentChat)) return false;
     return true;
   } catch (e) {
     return false;
@@ -3627,11 +3729,41 @@ function prefetchNeighbours(savedTarget) {
 // CHANGED: cached threads now paint synchronously from threadCache before the
 // first await and refresh via delta in the background, so switching chats is
 // instant instead of re-paging /tg-chat every time.
+// Bridge Fix 1: resolve a sidebar target to the cache entry for the same
+// thread. A bare title matches only on positive evidence — a title-only
+// cache key, or the thread's URL — never an arbitrary entry. A miss is
+// safe (openThread falls through to loadChat); a wrong hit is not.
+function resolveCachedThread(target) {
+  const direct = getCachedThread(target);
+  if (direct) return { key: String(target), entry: direct };
+  const t = String(target);
+  const isBare = t.indexOf("://") === -1 && !t.startsWith("http");
+  if (!isBare) return null;
+  for (const k in threadCache) {
+    const cand = threadCache[k];
+    if (!cand) continue;
+    if (typeof cand.threadUrl === "string" && cand.threadUrl !== "" &&
+        currentThreadUrl && cand.threadUrl === currentThreadUrl) {
+      return { key: k, entry: cand };
+    }
+    // r4: a URL-keyed entry is findable by bare title only through the
+    // title recorded when it was cached — the key itself is a URL, and
+    // the old `!cand.threadUrl` guard excluded exactly these entries.
+    // (The URL branch above is near-dead in openThread: it nulls
+    // currentThreadUrl just before calling this.)
+    if (sameThreadTitle((typeof cand.title === "string" && cand.title !== "") ? cand.title : k, t)) {
+      return { key: k, entry: cand };
+    }
+  }
+  return null;
+}
+
 async function openThread(target, displayTitle) {
   // Round 2: every open (re)asserts the pin and starts a new scroll
   // generation, so delayed re-scrolls from a previous open are dead.
   pinToBottom = true;
   scrollGen++;
+  const myGen = scrollGen;
   ensureMessagesScrollListener();
   // Round B: a search belongs to the previous thread's message list —
   // this open paints unfiltered, so a stale query + count would lie
@@ -3696,10 +3828,20 @@ async function openThread(target, displayTitle) {
   showView("chat");
   const older = $("btn-older");
   if (older) older.hidden = true;
-  const cached = getCachedThread(target);
+  const resolved = resolveCachedThread(target);
+  const cached = resolved ? resolved.entry : null;
+  const resolvedKey = resolved ? resolved.key : target;
   if (cached && Array.isArray(cached.messages) && cached.messages.length > 0) {
     // Synchronous paint: no await has happened yet, so zero /tg-chat fetches.
-    const painted = renderCachedMessages(target);
+    const painted = renderCachedMessages(resolvedKey);
+    // r4: renderCachedMessages sets currentChat to the cache key (a URL
+    // when the entry is URL-keyed). Restore the target the user opened,
+    // or refreshThreadReplace(target) below bails on its
+    // target!==currentChat guard, the replace refresh never runs,
+    // lastReplaceRefreshOk stays false, and the "Open" mark (set above
+    // against the bare target) goes stale.
+    currentChat = target;
+    try { markOpenThread(); } catch (e) {}
     // Round 2: chatOffset counts held messages, so Load older continues
     // exactly where the cache ends instead of re-fetching from offset 0.
     if (painted > 0) chatOffset = Math.max(chatOffset, painted);
@@ -3726,6 +3868,7 @@ async function openThread(target, displayTitle) {
   // blank screen while the first page fetches.
   try { showChatLoading(); } catch (e) {}
   await loadChat(0, false);
+  if (myGen !== scrollGen) return;
   // Belt-and-braces: the open must end at the newest message. Gated on
   // the pin, so a user who scrolled during the fetch is not yanked.
   if (pinToBottom) scrollToBottomSettled();

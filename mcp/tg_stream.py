@@ -180,7 +180,7 @@ _RELATIVE_TIME_SUFFIX_RE = re.compile(
     r"|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes"
     r"|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks"
     r"|mo|mos|month|months|y|yr|yrs|year|years)"
-    r"|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$",
+    r"|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$",
     re.IGNORECASE,
 )
 

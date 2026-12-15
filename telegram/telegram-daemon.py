@@ -103,11 +103,13 @@ Never responds to:
   - DMs from anyone other than the owner
   - Group messages that don't mention the bot
 """
+import copy
 import json
 import hashlib
 import logging
 import os
 import re
+import shutil
 import socket
 import ssl
 import http.client
@@ -120,6 +122,7 @@ import time
 import urllib.parse
 import urllib.request
 import urllib.error
+import uuid
 
 # Shared decide classification + wording (ONE approval process for the
 # daemon command, the Web App form, and the control panel). The canonical
@@ -441,6 +444,7 @@ def tg_download_file(file_id, suffix=None, attempts=3):
     """
     last_exc = None
     for attempt in range(1, attempts + 1):
+        local = None
         try:
             info = tg_call("getFile", {"file_id": file_id}, timeout=30)
             file_path = info["result"]["file_path"]
@@ -454,6 +458,11 @@ def tg_download_file(file_id, suffix=None, attempts=3):
                 f.write(resp.read())
             return local
         except Exception as e:
+            if local is not None:
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
             last_exc = e
             log.warning("tg_download_file attempt %d/%d failed: %s", attempt, attempts, e)
             if attempt < attempts:
@@ -509,6 +518,7 @@ def _is_transient_error(e, include_http_500=False):
     malformed responses (the shim answered, so Muse may already have
     processed the prompt), or anything else.
     (code review of the retry fix.)
+    See _is_prompt_never_sent_timeout for the narrow "prompt did not appear" exception.
 
     HTTP 500 is NOT transient by default: a 500 may mean the shim
     accepted the prompt and failed mid-send, so retrying could
@@ -541,12 +551,39 @@ def _is_transient_error(e, include_http_500=False):
     return False
 
 
+def _is_prompt_never_sent_timeout(e):
+    """True only when the driver's "prompt did not appear" error proves
+    the prompt never left the composer, so a retry cannot double-send.
+
+    Requires both: shim_error_reason(e) contains "prompt did not appear",
+    and the failure is timeout-flavored: HTTP 502/504, TimeoutError /
+    socket.timeout, or URLError whose reason is TimeoutError / socket.timeout.
+    """
+    try:
+        reason = shim_error_reason(e)
+    except Exception:
+        return False
+    if "prompt did not appear" not in reason:
+        return False
+    if isinstance(e, urllib.error.HTTPError) and e.code in (502, 504):
+        return True
+    if isinstance(e, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(e, urllib.error.URLError):
+        r = getattr(e, "reason", None)
+        return isinstance(r, (TimeoutError, socket.timeout))
+    return False
+
+
 def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=None, state=None, retries=2, return_bubbles=False):
     """Send a prompt to Muse via the MUSE_MCP shim, return the reply text.
 
     If the browser was idle-down, the driver relaunches it lazily on
     this call (cold start ~4-6 s). On success the state's browser_state
     is set back to "up" (the caller persists it with save_state).
+    Narrow exception: if the driver reports "prompt did not appear in the
+    transcript" (the prompt never left the composer), one extra retry is
+    allowed even past the 60 s guard, because retrying cannot double-send.
 
     Retries transient failures only (HTTP 502/503/504, connection
     errors). 2026-11-16: the first call after an idle close failed
@@ -580,6 +617,7 @@ def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=
         headers["x-muse-chat"] = str(chat)
     data = json.dumps(payload).encode()
     last_exc = None
+    prompt_retry_used = False  # Bug 4: one-shot "prompt did not appear" retry (see below)
     for attempt in range(retries + 1):
         started = time.time()
         try:
@@ -608,6 +646,24 @@ def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=
             # Cold start: if the browser was idle-down, a 500 is the
             # driver failing before the prompt was submitted, so it is
             # safe to retry (see _is_transient_error).
+            # Narrow one-shot retry (Bug 4): "prompt did not appear"
+            # proves the prompt never left the composer (driver DOM
+            # check), so a retry cannot double-send. There is no
+            # daemon-side reload endpoint and muse_close() must NOT
+            # be substituted -- the already-live driver fix heals the
+            # wedge on the next waitForComposer call; wait_for_browser
+            # just waits for that healed browser.
+            if _is_prompt_never_sent_timeout(e) and not prompt_retry_used:
+                prompt_retry_used = True
+                log.warning(
+                    "Muse call failed with 'prompt did not appear' (attempt %d/%d, %.1fs): waiting for healed browser and retrying once",
+                    attempt + 1, retries + 1, elapsed,
+                )
+                if not wait_for_browser(timeout=30):
+                    _TURN_STATUS.update({"in_turn": False, "started_at": 0})
+                    raise
+                time.sleep(5 * (attempt + 1))
+                continue
             cold = state is not None and state.get("browser_state") == "idle-down"
             if attempt >= retries or elapsed >= 60 or not _is_transient_error(e, include_http_500=cold):
                 _TURN_STATUS.update({"in_turn": False, "started_at": 0})
@@ -625,6 +681,7 @@ def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=
                     "Browser did not become ready within 30s after attempt %d/%d; giving up",
                     attempt + 1, retries + 1,
                 )
+                _TURN_STATUS.update({"in_turn": False, "started_at": 0})
                 raise
             time.sleep(5 * (attempt + 1))
     _TURN_STATUS.update({"in_turn": False, "started_at": 0})
@@ -696,13 +753,33 @@ _LONG_TURN_STILL_WORKING_S = 5 * 60  # tell the owner once that a long turn is s
 _LONG_TURN_PENDING_MAX_AGE_S = 2 * 60 * 60  # a pending-turn relay override older than this is dropped
 
 
-def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S):
+def _relay_pending_turn_matches(state, chat_id, turn_token):
+    """True when the relay pending-turn marker matches this turn's token."""
+    if state is None or turn_token is None:
+        return False
+    marker = state.get("relay_pending_turn")
+    if not isinstance(marker, dict):
+        return False
+    if marker.get("turn_token") != turn_token:
+        return False
+    marker_chat_id = marker.get("chat_id")
+    if marker_chat_id is not None and chat_id is not None and marker_chat_id != int(chat_id):
+        return False
+    return True
+
+
+def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None):
     """Send a prompt and wait for the full reply (serialized: one turn at a time on the shared browser)."""
     with _MUSE_TURN_LOCK:
-        return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s)
+        # The live path previously never touched the flag; keep /status accurate while this turn runs.
+        _TURN_STATUS.update({"in_turn": True, "started_at": int(time.time())})
+        try:
+            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token)
+        finally:
+            _TURN_STATUS.update({"in_turn": False, "started_at": 0})
 
 
-def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S):
+def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None):
     """Send a prompt and wait for the full reply, however long the turn takes.
 
     Returns (bubbles, completed). On completion bubbles holds every reply
@@ -758,7 +835,22 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     started = time.time()
     noted = False
     while True:
-        r = muse_wait(timeout_sec=_LONG_TURN_POLL_S)
+        try:
+            r = muse_wait(timeout_sec=_LONG_TURN_POLL_S)
+        except Exception as e:
+            _MUSE_STATUS.update({"ok": False, "error": str(e)[:200],
+                                 "error_at": int(time.time())})
+            if state is not None:
+                state["relay_pending_turn"] = {
+                    "turn_token": turn_token,
+                    "thread_url": thread_url or state.get("relay_thread_url"),
+                    "since": int(started),
+                }
+                if chat_id is not None:
+                    state["relay_pending_turn"]["chat_id"] = int(chat_id)
+                save_state(state)
+            log.warning("muse_wait transport failed but turn may be live: left relay_pending_turn so a late reply is delivered")
+            raise
         if isinstance(r, dict) and r.get("error") and not r.get("reply") and not r.get("messages"):
             err = str(r.get("error"))
             _MUSE_STATUS.update({"ok": False, "error": err[:200],
@@ -774,6 +866,7 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
                 # never comes; a late real reply arriving as well is
                 # strictly better than losing it.
                 state["relay_pending_turn"] = {
+                    "turn_token": turn_token,
                     "thread_url": thread_url or state.get("relay_thread_url"),
                     "since": int(started),
                 }
@@ -796,6 +889,7 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
         if elapsed >= budget_s:
             if state is not None:
                 state["relay_pending_turn"] = {
+                    "turn_token": turn_token,
                     "thread_url": thread_url or state.get("relay_thread_url"),
                     "since": int(started),
                 }
@@ -1209,14 +1303,22 @@ def load_state():
 
 
 def save_state(state):
+    # Round 4: worker threads mutate `state` without _STATE_LOCK (e.g.
+    # _muse_turn_bubbles_unlocked sets relay_pending_turn, the main
+    # thread mutates relay keys), while json.dump(state) used to run
+    # under the lock — a mutation mid-dump raised RuntimeError
+    # ("dictionary changed size during iteration") and aborted the
+    # turn (or killed the daemon from the relay). Snapshot under the
+    # lock, then write the snapshot outside it.
     with _STATE_LOCK:
-        _state_dir = os.path.dirname(STATE_FILE)
-        if _state_dir:
-            os.makedirs(_state_dir, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, STATE_FILE)
+        snapshot = copy.deepcopy(state)
+    _state_dir = os.path.dirname(STATE_FILE)
+    if _state_dir:
+        os.makedirs(_state_dir, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snapshot, f)
+    os.replace(tmp, STATE_FILE)
 
 
 def _chat_thread_entry(state, chat_id):
@@ -1281,11 +1383,19 @@ def _mark_offsets_done(state, next_offsets):
         return offset
 
 
+def _suppress_relay_replies(state, texts):
+    with _STATE_LOCK:
+        suppress = list(state.get("relay_suppress", []))
+        for text in texts:
+            digest = text_digest(str(text or "").strip())
+            if digest not in suppress:
+                suppress.append(digest)
+        state["relay_suppress"] = suppress[-500:]
+        save_state(state)
+
+
 def suppress_relay_reply(state, text):
-    suppress = set(state.get("relay_suppress", []))
-    suppress.add(text_digest(str(text or "").strip()))
-    state["relay_suppress"] = list(suppress)[-500:]
-    save_state(state)
+    _suppress_relay_replies(state, [text])
 
 
 # Relay freshness bounds (stale-delta fix v2, 2026-11-17): v1 capped a
@@ -1413,6 +1523,16 @@ def relay_muse_deltas(state):
         save_state(state)
         log.warning("Muse delta read failed: %s (consecutive failures: %d)", e, failures)
         return
+    if not isinstance(data, dict):
+        # Round 4: a non-dict payload used to crash the daemon on
+        # data.get() below (the relay call was unguarded). Treat it
+        # as a failed read instead.
+        failures = int(state.get("relay_failures", 0)) + 1
+        state["relay_failures"] = failures
+        save_state(state)
+        log.warning("Muse delta read returned non-dict payload (%r); skipping this poll (consecutive failures: %d)",
+                    type(data), failures)
+        return
 
     now = int(time.time())
     failures = int(state.get("relay_failures", 0))
@@ -1490,7 +1610,8 @@ def relay_muse_deltas(state):
         if _pending_stale:
             state.pop("relay_pending_turn", None)
 
-    suppress = set(state.get("relay_suppress", []))
+    suppress = list(state.get("relay_suppress", []))
+    consumed_suppress = set()
     forwarded = state.get("relay_forwarded", [])
     forwarded_set = set(forwarded)
     new_texts = []
@@ -1520,7 +1641,7 @@ def relay_muse_deltas(state):
         if digest in suppress:
             # Promote to forwarded: a suppressed reply that re-appears
             # in a later delta window must still be recognised as seen.
-            suppress.discard(digest)
+            consumed_suppress.add(digest)
             if digest not in forwarded_set:
                 forwarded_set.add(digest)
                 forwarded.append(digest)
@@ -1543,34 +1664,44 @@ def relay_muse_deltas(state):
         new_texts = []
     elif len(new_texts) > _RELAY_TRUSTED_CAP:
         # Even a trusted read never dumps a batch: deliver only the
-        # newest message, drop the rest as stale.
-        dropped = new_texts[:-_RELAY_TRUSTED_CAP]
+        # first messages, in order, drop the rest. Round 4: the old
+        # code delivered the NEWEST 5, so a fresh multi-bubble reply
+        # over 5 bubbles lost its opening bubbles. A trusted batch is
+        # fresh by the relay's own gate (recent successful read, no
+        # failures), so oldest-first preserves the reply.
+        dropped = new_texts[_RELAY_TRUSTED_CAP:]
         for digest, _text in dropped:
             forwarded_set.add(digest)
             forwarded.append(digest)
         log.info("Muse delta relay: dropped %d stale deltas, delivering "
-                 "newest %d (batch %d, trusted)",
+                 "first %d (batch %d, trusted)",
                  len(dropped), _RELAY_TRUSTED_CAP, len(new_texts))
-        new_texts = new_texts[-_RELAY_TRUSTED_CAP:]
+        new_texts = new_texts[:_RELAY_TRUSTED_CAP]
 
     dest = OWNER_ID
     if pending_fresh and pending_turn.get("chat_id") is not None:
         dest = pending_turn["chat_id"]
     for digest, text in new_texts:
         try:
-            send_reply(dest, text)
+            ok = send_reply(dest, text)
+            if not ok:
+                log.warning("Muse delta relay to %s failed: digest=%s len=%d", dest, digest, len(text))
+                continue
             log.info("Muse delta relay: forwarded to %s (%d chars)", dest, len(text))
             forwarded_set.add(digest)
             forwarded.append(digest)
         except Exception as e:
-            log.warning("Muse delta relay to %s failed: %s", dest, e)
+            log.warning("Muse delta relay to %s failed: digest=%s len=%d error=%s", dest, digest, len(text), e)
             continue
 
     if pending_fresh and new_texts:
-        # The expected reply arrived; the override is spent.
-        state.pop("relay_pending_turn", None)
+        # Spend the pending-turn override only when every digest was delivered.
+        if all(digest in forwarded_set for digest, _ in new_texts):
+            state.pop("relay_pending_turn", None)
 
-    state["relay_suppress"] = list(suppress)
+    with _STATE_LOCK:
+        current = list(state.get("relay_suppress", []))
+        state["relay_suppress"] = [d for d in current if d not in consumed_suppress]
     state["relay_forwarded"] = forwarded[-500:]
     state["relay_failures"] = 0
     state["relay_last_ok_at"] = now
@@ -1688,19 +1819,23 @@ def send_muse_reply(chat_id, reply, message_id=None):
 def send_muse_bubbles(chat_id, bubbles, message_id=None):
     """Send every reply bubble as its own Telegram message, in order.
 
-    Multi-bubble fix (2026-11-18): returns the bubbles joined with a
-    blank line, for voice and logging, which still want one text.
+    Returns the list of texts actually delivered. Empty/whitespace-only
+    bubbles are dropped before sending, so the returned list may be shorter
+    than the input list.
     """
     del message_id
     texts = [str(b or "").strip() for b in (bubbles or []) if str(b or "").strip()]
-    # Return only the text that was actually delivered: callers use the
-    # return value to decide whether the user got the reply (and whether
-    # the offset may advance), so a failed send must not look like one.
     sent = []
-    for text in texts:
+    sent_indexes = set()
+    for i, text in enumerate(texts):
         if send_reply(chat_id, text):
             sent.append(text)
-    return "\n\n".join(sent)
+            sent_indexes.add(i)
+    if len(sent) != len(texts):
+        lost = [i for i in range(len(texts)) if i not in sent_indexes]
+        log.warning("chat %s: sent %d of %d bubbles; lost indexes %s", chat_id, len(sent), len(texts), lost)
+    # No in-turn recovery: retrying would duplicate bubbles already sent.
+    return sent
 
 
 def _curl_telegram(url, form_args):
@@ -1956,9 +2091,9 @@ def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET):
                         continue
                     if url in sent_this_call:
                         continue
-                    sent_this_call.add(url)
                     if not os.path.exists(fpath):
                         continue
+                    sent_this_call.add(url)
                     mime = entry.get("mime", "")
                     name = _real_filename(fpath, mime)
                     ext = os.path.splitext(name)[1].lower()
@@ -2037,6 +2172,7 @@ def speak_text(text, voice_name):
     if not clean:
         raise RuntimeError("nothing speakable in the reply")
     mp3 = None
+    mp3_from_script = False
     try:
         data = muse_post("/muse/speech", {"text": clean, "voice": voice_name}, timeout=SPEAK_TIMEOUT)
         mp3 = data.get("file")
@@ -2046,14 +2182,23 @@ def speak_text(text, voice_name):
     except Exception as e:
         log.warning("Shim speech failed (%s), falling back to speak.mjs", e)
         mp3 = _speak_via_script(clean, voice_name)
-    ogg = os.path.join(tempfile.gettempdir(), f"speak-{int(time.time())}.ogg")
-    conv = subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", mp3,
-         "-c:a", "libopus", "-b:a", "48k", ogg],
-        capture_output=True, text=True, timeout=120,
-    )
-    if conv.returncode != 0 or not os.path.exists(ogg):
-        raise RuntimeError(f"ffmpeg convert failed: {conv.stderr[-300:]}")
+        mp3_from_script = True
+    ogg = os.path.join(tempfile.gettempdir(), f"speak-{uuid.uuid4().hex}.ogg")
+    try:
+        conv = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", mp3,
+             "-c:a", "libopus", "-b:a", "48k", ogg],
+            capture_output=True, text=True, timeout=120,
+        )
+        if conv.returncode != 0 or not os.path.exists(ogg):
+            raise RuntimeError(f"ffmpeg convert failed: {conv.stderr[-300:]}")
+    finally:
+        # Round 4: _speak_via_script mints a fresh mkdtemp dir per
+        # fallback call and nothing ever deleted it (only the .ogg was
+        # unlinked) — one leaked dir + mp3 per fallback voice reply.
+        # The shim-speech mp3 is the shim's file; leave it alone.
+        if mp3_from_script and mp3:
+            shutil.rmtree(os.path.dirname(mp3), ignore_errors=True)
     return ogg
 
 
@@ -2673,8 +2818,16 @@ def handle_command(cmd, arg, chat_id, state):
                 send_reply(chat_id, f"Image generation failed — no file came back: {data}")
                 return True
             caption = data.get("reply", "")[:500] if data.get("reply") else None
-            send_photo(chat_id, photo, caption=caption)
-            log.info("Image sent in chat %s (%d bytes)", chat_id, data.get("bytes", 0))
+            try:
+                send_photo(chat_id, photo, caption=caption)
+                log.info("Image sent in chat %s (%d bytes)", chat_id, data.get("bytes", 0))
+            finally:
+                # Round 4: the generated file was never deleted — one
+                # leaked file per /image call.
+                try:
+                    os.unlink(photo)
+                except OSError:
+                    pass
         except Exception as e:
             log.error("Image generation failed: %s", e)
             send_reply(chat_id, f"Sorry, image generation failed: {e}")
@@ -2815,6 +2968,10 @@ def chat_context_header(update):
             f"{sender_name}{sender_handle}.]\n\n")
 
 
+# Edits older than this many seconds are ignored (stale edit guard, fix #11).
+EDIT_RECENCY_WINDOW_S = 600
+
+
 def classify(update):
     """
     Decide what to do with an update.
@@ -2830,6 +2987,16 @@ def classify(update):
     msg = update.get("message") or update.get("edited_message")
     if not msg:
         return ("ignore", None)
+    # Stale-edit guard: only act on edits made within the recency window.
+    # Brand-new messages (update["message"]) never enter this branch.
+    if update.get("edited_message") is not None:
+        edit_date = msg.get("edit_date")
+        if not edit_date or (time.time() - edit_date) > EDIT_RECENCY_WINDOW_S:
+            log.info(
+                "Ignoring stale edit (edit_date=%s, window=%ss)",
+                edit_date, EDIT_RECENCY_WINDOW_S,
+            )
+            return ("ignore", None)
     sender = msg.get("from", {})
     if sender.get("is_bot"):
         return ("ignore", None)
@@ -2863,7 +3030,11 @@ def classify(update):
     # Commands (text starting with /).
     if text.startswith("/"):
         parts = text[1:].split(None, 1)
-        cmd = parts[0].split("@")[0].lower()
+        cmd_target = parts[0].split("@", 1)
+        cmd = cmd_target[0].lower()
+        target = cmd_target[1] if len(cmd_target) > 1 else ""
+        if target and target.lower() != BOT_USERNAME.lower():
+            return ("ignore", None)
         arg = parts[1].strip() if len(parts) > 1 else ""
         return ("command", (chat_id, cmd, arg))
 
@@ -2905,7 +3076,7 @@ def queued_prompt_batch(updates, current_index, chat_id):
 
 
 def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
-                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0):
+                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0, batch_offsets=None):
     """Finish a text turn outside the poll loop so commands stay responsive.
 
     received_at/ack_at (epoch seconds, 0 = unknown) are for the P1 latency
@@ -2913,6 +3084,7 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     Telegram batch arrived, ack->reply is the turn itself, total is what
     the user waited. Without these numbers the next stall is invisible.
     """
+    turn_token = uuid.uuid4().hex[:12]
     muse_ok = False
     try:
         bubbles, completed = muse_turn_bubbles(
@@ -2921,32 +3093,41 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
             chat=chat,
             state=state,
             chat_id=chat_id,
+            turn_token=turn_token,
         )
         muse_ok = completed
     except Exception as e:
         log.error("MUSE_MCP call failed: %s", e)
-        bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
+        if _relay_pending_turn_matches(state, chat_id, turn_token):
+            bubbles = []
+            log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
+        else:
+            bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
     try:
-        for b in bubbles:
-            suppress_relay_reply(state, b)
-        reply = send_muse_bubbles(chat_id, bubbles, message_id)
+        delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+        reply = "\n\n".join(delivered)
+        _suppress_relay_replies(state, delivered)
+        if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
+            # batch_offsets carries exact processed ids; range fallback assumes consecutive ids
+            if batch_offsets is not None:
+                _mark_offsets_done(state, batch_offsets)
+            else:
+                _mark_offsets_done(state, range(batch_offset - len(prompts) + 1, batch_offset + 1))
+        elif muse_ok and not [b for b in bubbles if str(b or "").strip()]:
+            # Round 4: the turn completed but produced no text bubbles
+            # (e.g. approval-only turn). Nothing to deliver, so the
+            # update is done — holding the offset would replay the
+            # whole prompt on restart.
+            if batch_offsets is not None:
+                _mark_offsets_done(state, batch_offsets)
+            else:
+                _mark_offsets_done(state, range(batch_offset - len(prompts) + 1, batch_offset + 1))
         if muse_ok:
             maybe_send_new_media(chat_id, state, chat_target=chat)
-        if reply:
+        if delivered:
             maybe_send_voice(chat_id, reply, state, voice_once=voice_once)
             check_approval_note(chat_id)
-        # Only advance the persisted offset when the user actually got a reply
-        # (reply is truthy, i.e. at least one bubble was actually delivered). A
-        # completed turn with empty bubbles delivers nothing, so muse_ok alone is
-        # not enough. If nothing was sent, leave the offset alone so a restart
-        # re-delivers the update and the turn is retried instead of silently lost.
-        # The batch covers len(prompts) consecutive updates, so mark that whole range.
-        if reply:
-            _mark_offsets_done(state, range(batch_offset - len(prompts) + 1, batch_offset + 1))
         else:
-            # An empty completed turn can mean Muse is waiting on an
-            # approval card — surface it now instead of leaving the
-            # approval pending with no note (2026-11-30).
             check_approval_note(chat_id)
             log.warning("Text turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
                         chat_id)
@@ -3084,6 +3265,8 @@ def main():
     # silent stall with no error trail.
     _batch_received_at = 0.0
     _batch_count = 0
+    # Round 4: highest update_id delivered so far (gap-fill below).
+    _prev_max_id = int(state.get("offset", 0) or 0)
     while True:
         _now = time.time()
         if _batch_received_at and _now - _batch_received_at > 90:
@@ -3113,10 +3296,26 @@ def main():
         _batch_received_at = time.time()
         _batch_count = len(updates.get("result", []))
         write_status(state)
-        relay_muse_deltas(state)
+        try:
+            relay_muse_deltas(state)
+        except Exception as e:
+            # Round 4: the relay used to run unguarded here, so any
+            # unexpected relay failure (bad /muse/read payload, corrupt
+            # state value, save_state error) killed the whole daemon.
+            # A failed relay poll must never take down Telegram polling.
+            log.error("Muse delta relay failed (polling continues): %s", e, exc_info=True)
         batched_update_ids = set()
+        _poison_unparsed = False
         for update_index, update in enumerate(updates.get("result", [])):
-            update_id = update["update_id"]
+            if not isinstance(update, dict):
+                log.error("non-dict update entry in batch: %r", update)
+                _poison_unparsed = True
+                continue
+            update_id = update.get("update_id")
+            if not isinstance(update_id, int):
+                log.error("update missing usable update_id: %r", update)
+                _poison_unparsed = True
+                continue
             next_offset = update_id + 1
             if update_id in batched_update_ids:
                 continue
@@ -3129,221 +3328,305 @@ def main():
             # to state.json after send_reply, so a restart re-polls
             # the unanswered update and the reply gets delivered.
             offset = next_offset
-            kind, data = classify(update)
-            if kind == "ignore":
-                _mark_offsets_done(state, next_offset)
-                continue
-            if kind == "callback":
-                chat_id, callback_id, message_id, cb_data, from_id = data
-                log.info("Callback query %r in chat %s", cb_data, chat_id)
-                try:
-                    handle_callback_query(cb_data, chat_id, message_id, callback_id, from_id, state)
-                except Exception as e:
-                    log.error("callback query failed: %s", e)
-                _mark_offsets_done(state, next_offset)
-                last_activity = time.time()
-                continue
-            inbound_message = update.get("message") or update.get("edited_message") or {}
-            react_to_inbound(chat_id=inbound_message.get("chat", {}).get("id"),
-                             message_id=inbound_message.get("message_id"))
-
-            if kind == "command":
-                chat_id, cmd, arg = data
-                log.info("Command /%s %s in chat %s", cmd, arg, chat_id)
-                try:
-                    if not handle_command(cmd, arg, chat_id, state):
-                        send_reply(chat_id, f"Unknown command /{cmd}. Try /help.")
-                except Exception as e:
-                    log.error("command /%s failed: %s", cmd, e)
-                    send_reply(chat_id, f"Sorry, /{cmd} hit an error: {e}")
-                _mark_offsets_done(state, next_offset)
-                last_activity = time.time()
-                continue
-
-            if kind == "voice":
-                chat_id, file_id, message_id = data
-                voice_started = time.time()
-                log.info("Voice note in chat %s, transcribing...", chat_id)
-                try:
-                    tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
-                except Exception:
-                    pass
-                try:
-                    transcript = transcribe_voice(file_id)
-                except Exception as e:
-                    log.error("transcription failed: %s", e)
-                    send_reply(chat_id, "Sorry — I couldn't transcribe that voice note. Try sending it as text.")
-                    _mark_offsets_done(state, next_offset)
-                    continue
-                if not transcript:
-                    send_reply(chat_id, "I couldn't hear anything in that voice note.")
-                    _mark_offsets_done(state, next_offset)
-                    continue
-                log.info("Voice transcript (%d chars): %r", len(transcript), transcript[:150])
-                prompt = chat_context_header(update) + f"[voice note] {transcript}"
-                muse_ok = False
-                try:
-                    # Main loop: same 300s bound as the old blocking call,
-                    # so a long voice turn never stalls Telegram polling
-                    # longer than before; the pending-turn relay handoff
-                    # delivers the late reply.
-                    turn_entry = _chat_thread_entry(state, chat_id)
-                    turn_chat = turn_entry.get("chat")
-                    bubbles, completed = muse_turn_bubbles(
-                        prompt,
-                        new_thread=turn_entry.get("new_thread", False),
-                        chat=turn_chat,
-                        state=state,
-                        chat_id=chat_id,
-                        budget_s=300,
-                    )
-                    turn_entry["new_thread"] = False
-                    save_state(state)
-                    muse_ok = completed
-                except Exception as e:
-                    log.error("MUSE_MCP call failed: %s", e)
-                    bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
-                for b in bubbles:
-                    suppress_relay_reply(state, b)
-                reply = send_muse_bubbles(chat_id, bubbles, message_id)
-                if muse_ok:
-                    maybe_send_new_media(chat_id, state, chat_target=turn_chat)
-                if reply:
-                    maybe_send_voice(chat_id, reply, state)
-                    check_approval_note(chat_id)
-                    _mark_offsets_done(state, next_offset)
-                else:
-                    check_approval_note(chat_id)
-                    log.warning("Voice turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
-                                chat_id)
-                log.info("Replied to voice note in chat %s (%d chars, took %.1fs)", chat_id, len(reply),
-                         time.time() - voice_started)
-                last_activity = time.time()
-                continue
-
-            if kind == "media":
-                chat_id, prompt, files, message_id = data
-                media_started = time.time()
-                log.info("Media (%d files) in chat %s", len(files), chat_id)
-                try:
-                    tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
-                except Exception:
-                    pass
-                local_paths = []
-                muse_ok = False
-                try:
-                    for _kind, file_id in files:
-                        local_paths.append(tg_download_file(file_id))
-                    # Main loop: same 300s bound as the old blocking call,
-                    # so a long media turn never stalls Telegram polling
-                    # longer than before; the pending-turn relay handoff
-                    # delivers the late reply.
-                    turn_entry = _chat_thread_entry(state, chat_id)
-                    turn_chat = turn_entry.get("chat")
-                    bubbles, completed = muse_turn_bubbles(
-                        chat_context_header(update) + prompt,
-                        new_thread=turn_entry.get("new_thread", False),
-                        chat=turn_chat,
-                        files=local_paths,
-                        state=state,
-                        chat_id=chat_id,
-                        budget_s=300,
-                    )
-                    turn_entry["new_thread"] = False
-                    save_state(state)
-                    muse_ok = completed
-                except Exception as e:
-                    log.error("MUSE_MCP media call failed: %s", e)
-                    bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
-                finally:
-                    for p in local_paths:
-                        try:
-                            os.unlink(p)
-                        except OSError:
-                            pass
-                for b in bubbles:
-                    suppress_relay_reply(state, b)
-                reply = send_muse_bubbles(chat_id, bubbles, message_id)
-                if muse_ok:
-                    maybe_send_new_media(chat_id, state, chat_target=turn_chat)
-                if reply:
-                    maybe_send_voice(chat_id, reply, state)
-                    check_approval_note(chat_id)
-                    _mark_offsets_done(state, next_offset)
-                else:
-                    check_approval_note(chat_id)
-                    log.warning("Media turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
-                                chat_id)
-                log.info("Replied to media in chat %s (%d chars, took %.1fs)", chat_id, len(reply),
-                         time.time() - media_started)
-                last_activity = time.time()
-                continue
-
-            # Plain text prompt (supports a "voice " one-shot prefix).
-            chat_id, text, _files, message_id = data
-            batch, consumed_ids = queued_prompt_batch(
-                updates, update_index, chat_id
-            )
-            batched_update_ids.update(consumed_ids)
-            batch_offset = batch[-1][0]
-            offset = batch_offset
-            for _offset, _queued_text, queued_message_id in batch[1:]:
-                react_to_inbound(chat_id, queued_message_id)
-            prompts = []
-            voice_once = False
-            for _offset, queued_text, _message_id in batch:
-                if queued_text.lower().startswith("voice ") and len(queued_text) > 6:
-                    voice_once = True
-                    queued_text = queued_text[6:].strip()
-                prompts.append(queued_text)
-            if len(prompts) == 1:
-                prompt = prompts[0]
-                log.info("Replying in chat %s: %r (voice_once=%s)", chat_id, prompt[:120], voice_once)
-            else:
-                prompt = (
-                    "The user sent these messages in sequence. Answer all of them in one "
-                    "coherent reply, preserving the order and addressing each request:\n\n"
-                    + "\n\n".join(
-                        f"[Message {i}]\n{queued_text}"
-                        for i, queued_text in enumerate(prompts, 1)
-                    )
-                )
-                log.info(
-                    "Batching %d prompts in chat %s into one Muse turn",
-                    len(prompts), chat_id,
-                )
-            received_at = _batch_received_at
-            ack_at = 0.0
             try:
-                ack = (
-                    "Got it. I’m handling this now."
-                    if len(prompts) == 1
-                    else f"Got it. I’m bundling {len(prompts)} queued messages into one turn."
+                kind, data = classify(update)
+                if kind == "ignore":
+                    _mark_offsets_done(state, next_offset)
+                    continue
+                if kind == "callback":
+                    chat_id, callback_id, message_id, cb_data, from_id = data
+                    log.info("Callback query %r in chat %s", cb_data, chat_id)
+                    try:
+                        handle_callback_query(cb_data, chat_id, message_id, callback_id, from_id, state)
+                    except Exception as e:
+                        log.error("callback query failed: %s", e)
+                    _mark_offsets_done(state, next_offset)
+                    last_activity = time.time()
+                    continue
+                inbound_message = update.get("message") or update.get("edited_message") or {}
+                react_to_inbound(chat_id=inbound_message.get("chat", {}).get("id"),
+                                 message_id=inbound_message.get("message_id"))
+
+                if kind == "command":
+                    chat_id, cmd, arg = data
+                    log.info("Command /%s %s in chat %s", cmd, arg, chat_id)
+                    try:
+                        if not handle_command(cmd, arg, chat_id, state):
+                            send_reply(chat_id, f"Unknown command /{cmd}. Try /help.")
+                    except Exception as e:
+                        log.error("command /%s failed: %s", cmd, e)
+                        send_reply(chat_id, f"Sorry, /{cmd} hit an error: {e}")
+                    _mark_offsets_done(state, next_offset)
+                    last_activity = time.time()
+                    continue
+
+                if kind == "voice":
+                    chat_id, file_id, message_id = data
+                    voice_started = time.time()
+                    log.info("Voice note in chat %s, transcribing...", chat_id)
+                    try:
+                        tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
+                    except Exception:
+                        pass
+                    try:
+                        transcript = transcribe_voice(file_id)
+                    except Exception as e:
+                        log.error("transcription failed: %s", e)
+                        # Round 4: only consume the update if the user
+                        # actually got the error note — a failed send
+                        # used to swallow the voice note silently.
+                        if send_reply(chat_id, "Sorry — I couldn't transcribe that voice note. Try sending it as text."):
+                            _mark_offsets_done(state, next_offset)
+                        continue
+                    if not transcript:
+                        if send_reply(chat_id, "I couldn't hear anything in that voice note."):
+                            _mark_offsets_done(state, next_offset)
+                        continue
+                    log.info("Voice transcript (%d chars): %r", len(transcript), transcript[:150])
+                    prompt = chat_context_header(update) + f"[voice note] {transcript}"
+                    muse_ok = False
+                    # Round 4: the text path generates a per-turn token
+                    # (Fix 5) so a late real reply is not preceded by a
+                    # false sorry; voice/media never did, so a muse_wait
+                    # failure always sent the sorry even when the relay
+                    # was about to deliver the real reply.
+                    turn_token = uuid.uuid4().hex[:12]
+                    try:
+                        # Main loop: same 300s bound as the old blocking call,
+                        # so a long voice turn never stalls Telegram polling
+                        # longer than before; the pending-turn relay handoff
+                        # delivers the late reply.
+                        # Reserve the turn before calling Muse so another update
+                        # cannot start a competing turn for this chat.
+                        turn_entry = _chat_thread_entry(state, chat_id)
+                        turn_chat = turn_entry.get("chat")
+                        new_thread = turn_entry.get("new_thread", False)
+                        turn_entry["new_thread"] = False
+                        save_state(state)
+                        bubbles, completed = muse_turn_bubbles(
+                            prompt,
+                            new_thread=new_thread,
+                            chat=turn_chat,
+                            state=state,
+                            chat_id=chat_id,
+                            budget_s=300,
+                            turn_token=turn_token,
+                        )
+                        muse_ok = completed
+                    except Exception as e:
+                        log.error("MUSE_MCP call failed: %s", e)
+                        if _relay_pending_turn_matches(state, chat_id, turn_token):
+                            bubbles = []
+                            log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
+                        else:
+                            bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
+                    delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+                    reply = "\n\n".join(delivered)
+                    for b in delivered:
+                        suppress_relay_reply(state, b)
+                    if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
+                        _mark_offsets_done(state, next_offset)
+                    elif muse_ok and not [b for b in bubbles if str(b or "").strip()]:
+                        # Round 4: completed turn, no text bubbles
+                        # (e.g. approval-only) — update is done.
+                        _mark_offsets_done(state, next_offset)
+                    if muse_ok:
+                        maybe_send_new_media(chat_id, state, chat_target=turn_chat)
+                    if delivered:
+                        maybe_send_voice(chat_id, reply, state)
+                        check_approval_note(chat_id)
+                    else:
+                        check_approval_note(chat_id)
+                        log.warning("Voice turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
+                                    chat_id)
+                    log.info("Replied to voice note in chat %s (%d chars, took %.1fs)", chat_id, len(reply),
+                             time.time() - voice_started)
+                    last_activity = time.time()
+                    continue
+
+                if kind == "media":
+                    chat_id, prompt, files, message_id = data
+                    media_started = time.time()
+                    log.info("Media (%d files) in chat %s", len(files), chat_id)
+                    try:
+                        tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
+                    except Exception:
+                        pass
+                    local_paths = []
+                    muse_ok = False
+                    # Round 4: per-turn token, as in the voice path
+                    # above (Fix 5 sorry suppression).
+                    turn_token = uuid.uuid4().hex[:12]
+                    try:
+                        for _kind, file_id in files:
+                            local_paths.append(tg_download_file(file_id))
+                        # Main loop: same 300s bound as the old blocking call,
+                        # so a long media turn never stalls Telegram polling
+                        # longer than before; the pending-turn relay handoff
+                        # delivers the late reply.
+                        # Reserve the turn before calling Muse so another update
+                        # cannot start a competing turn for this chat.
+                        turn_entry = _chat_thread_entry(state, chat_id)
+                        turn_chat = turn_entry.get("chat")
+                        new_thread = turn_entry.get("new_thread", False)
+                        turn_entry["new_thread"] = False
+                        save_state(state)
+                        bubbles, completed = muse_turn_bubbles(
+                            chat_context_header(update) + prompt,
+                            new_thread=new_thread,
+                            chat=turn_chat,
+                            files=local_paths,
+                            state=state,
+                            chat_id=chat_id,
+                            budget_s=300,
+                            turn_token=turn_token,
+                        )
+                        muse_ok = completed
+                    except Exception as e:
+                        log.error("MUSE_MCP media call failed: %s", e)
+                        if _relay_pending_turn_matches(state, chat_id, turn_token):
+                            bubbles = []
+                            log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
+                        else:
+                            bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
+                    finally:
+                        for p in local_paths:
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+                    delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+                    reply = "\n\n".join(delivered)
+                    for b in delivered:
+                        suppress_relay_reply(state, b)
+                    if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
+                        _mark_offsets_done(state, next_offset)
+                    elif muse_ok and not [b for b in bubbles if str(b or "").strip()]:
+                        # Round 4: completed turn, no text bubbles
+                        # (e.g. approval-only) — update is done.
+                        _mark_offsets_done(state, next_offset)
+                    if muse_ok:
+                        maybe_send_new_media(chat_id, state, chat_target=turn_chat)
+                    if delivered:
+                        maybe_send_voice(chat_id, reply, state)
+                        check_approval_note(chat_id)
+                    else:
+                        check_approval_note(chat_id)
+                        log.warning("Media turn in chat %s produced no deliverable reply; offset not advanced (update will re-deliver on restart)",
+                                    chat_id)
+                    log.info("Replied to media in chat %s (%d chars, took %.1fs)", chat_id, len(reply),
+                             time.time() - media_started)
+                    last_activity = time.time()
+                    continue
+
+                # Plain text prompt (supports a "voice " one-shot prefix).
+                chat_id, text, _files, message_id = data
+                batch, consumed_ids = queued_prompt_batch(
+                    updates, update_index, chat_id
                 )
-                send_reply(chat_id, ack)
-                ack_at = time.time()
-                tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
-            except Exception as e:
-                log.warning("prompt acknowledgement/typing failed: %s", e)
-            with _STATE_LOCK:
-                turn_entry = _chat_thread_entry(state, chat_id)
-                new_thread = turn_entry.get("new_thread", False)
-                chat = turn_entry.get("chat")
-                # Reserve /new for this prompt before the worker starts. This
-                # keeps a later prompt in its own fresh thread even while the
-                # previous worker is still using the shared browser.
-                turn_entry["new_thread"] = False
-                save_state(state)
-            fut = _TURN_EXECUTOR.submit(
-                process_text_turn,
-                chat_id, chat_context_header(update) + prompt, message_id, batch_offset, prompts,
-                voice_once, new_thread, chat, state,
-                received_at, ack_at,
-            )
-            fut._tg_chat_id = chat_id  # D5: lets _turn_done_callback tell the user on worker death
-            fut.add_done_callback(_turn_done_callback)
-            _TURN_FUTURES.append(fut)
-            last_activity = time.time()
+                batched_update_ids.update(consumed_ids)
+                batch_offsets = [o for o, _, _ in batch]
+                if batch_offsets != list(range(batch_offsets[0], batch_offsets[-1] + 1)):
+                    log.warning("Non-consecutive batch offsets: %s", batch_offsets)
+                batch_offset = batch[-1][0]
+                offset = batch_offset
+                for _offset, _queued_text, queued_message_id in batch[1:]:
+                    react_to_inbound(chat_id, queued_message_id)
+                prompts = []
+                voice_once = False
+                for _offset, queued_text, _message_id in batch:
+                    if queued_text.lower().startswith("voice ") and len(queued_text) > 6:
+                        voice_once = True
+                        queued_text = queued_text[6:].strip()
+                    prompts.append(queued_text)
+                if len(prompts) == 1:
+                    prompt = prompts[0]
+                    log.info("Replying in chat %s: %r (voice_once=%s)", chat_id, prompt[:120], voice_once)
+                else:
+                    prompt = (
+                        "The user sent these messages in sequence. Answer all of them in one "
+                        "coherent reply, preserving the order and addressing each request:\n\n"
+                        + "\n\n".join(
+                            f"[Message {i}]\n{queued_text}"
+                            for i, queued_text in enumerate(prompts, 1)
+                        )
+                    )
+                    log.info(
+                        "Batching %d prompts in chat %s into one Muse turn",
+                        len(prompts), chat_id,
+                    )
+                received_at = _batch_received_at
+                ack_at = 0.0
+                try:
+                    ack = (
+                        "Got it. I’m handling this now."
+                        if len(prompts) == 1
+                        else f"Got it. I’m bundling {len(prompts)} queued messages into one turn."
+                    )
+                    send_reply(chat_id, ack)
+                    ack_at = time.time()
+                    tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
+                except Exception as e:
+                    log.warning("prompt acknowledgement/typing failed: %s", e)
+                with _STATE_LOCK:
+                    turn_entry = _chat_thread_entry(state, chat_id)
+                    new_thread = turn_entry.get("new_thread", False)
+                    chat = turn_entry.get("chat")
+                    # Reserve /new for this prompt before the worker starts. This
+                    # keeps a later prompt in its own fresh thread even while the
+                    # previous worker is still using the shared browser.
+                    turn_entry["new_thread"] = False
+                    save_state(state)
+                fut = _TURN_EXECUTOR.submit(
+                    process_text_turn,
+                    chat_id, chat_context_header(update) + prompt, message_id, batch_offset, prompts,
+                    voice_once, new_thread, chat, state,
+                    received_at, ack_at,
+                    batch_offsets=batch_offsets,
+                )
+                fut._tg_chat_id = chat_id  # D5: lets _turn_done_callback tell the user on worker death
+                fut.add_done_callback(_turn_done_callback)
+                _TURN_FUTURES.append(fut)
+                last_activity = time.time()
+            except Exception:
+                log.error("failed handling update %s", update_id, exc_info=True)
+                _mark_offsets_done(state, next_offset)
+                last_activity = time.time()
+
+        # Gap-fill (round 4): update_ids consumed by Telegram update
+        # types excluded by allowed_updates (edited_message,
+        # message_reaction, chat_member, ...) never arrive, so their
+        # next_offsets are never marked done by any handler and the
+        # persisted offset stalls behind the gap forever — every
+        # restart then re-delivers the first message after the gap and
+        # duplicates a whole Muse turn. Fill ONLY ids that were never
+        # delivered in any poll: an in-flight text turn's update IS in
+        # some batch's delivered set, so its offset is never filled
+        # early and the contiguous-prefix protection is preserved.
+        _delivered_ids = {u.get("update_id") for u in updates.get("result", [])
+                          if isinstance(u, dict) and isinstance(u.get("update_id"), int)}
+        if _delivered_ids:
+            _gap_lo = max(_prev_max_id, int(state.get("offset", 0) or 0))
+            _gap_hi = max(_delivered_ids)
+            _missing = [m + 1 for m in range(_gap_lo, _gap_hi)
+                        if m not in _delivered_ids]
+            if _missing:
+                log.info("Filling %d never-delivered update offset(s): %s",
+                         len(_missing), _missing)
+                _mark_offsets_done(state, _missing)
+            _prev_max_id = max(_prev_max_id, _gap_hi)
+
+        if _poison_unparsed:
+            # An entry arrived with no usable update_id, so it cannot be
+            # marked done by id. Advance the persisted offset past the whole
+            # batch: every other update in this batch was already handled
+            # above. Only runs when a poison entry was actually seen, so
+            # in-flight text turns are unaffected in normal batches.
+            _max = max((u["update_id"] for u in updates.get("result", [])
+                        if isinstance(u, dict)
+                        and isinstance(u.get("update_id"), int)), default=None)
+            if _max is not None:
+                _mark_offsets_done(state, range(int(state.get("offset", 0) or 0) + 1, _max + 2))
 
         # On-demand: close the Muse browser after MUSE_IDLE_TIMEOUT
         # seconds with no handled message. The browser restarts lazily

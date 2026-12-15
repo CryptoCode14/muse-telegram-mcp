@@ -98,7 +98,7 @@ export function messageWindow(all, max, offset) {
 
 // A sidebar row's innerText carries the thread title PLUS a volatile
 // last-active relative time on its own line, e.g. "Telegram 14h",
-// "Main chat just now", "Project Alpha – Tasks 21h" (all seen
+// "Main chat just now", "ServiceTitan – Jobs & Scheduling 21h" (all seen
 // live 2026-12-01). The old cleaner only collapsed whitespace, so the
 // time got glued onto the title with a space — and a relative time must
 // never become (part of) a title. It also broke title-based identity:
@@ -112,7 +112,7 @@ export function messageWindow(all, max, offset) {
 // timestamp, and a volatile title breaks restore/open for every thread
 // it touches. Keep in sync with stripRelativeTimeSuffix in
 // tg_miniapp/app.js and _strip_relative_time in tg_stream.py.
-export const RELATIVE_TIME_SUFFIX_RE = /(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i
+export const RELATIVE_TIME_SUFFIX_RE = /(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i
 
 export function stripRelativeTimeSuffix(raw) {
   let t = String(raw || '')
@@ -631,19 +631,57 @@ class MuseDriver {
 
   async waitForComposer(timeoutMs = 90000) {
     const p = await this.requirePage()
-    await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
+    try {
+      await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
+    } catch (e) {
+      // 2026-12-08 (Dex outage): the tab can wedge on a half-loaded page
+      // (spinning renderer, stalled load) so the composer never appears and
+      // every send then fails the same way until a manual service restart.
+      // Reload once and retry once so a wedged tab heals itself.
+      try { await p.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
+      await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
+    }
     // wait until not busy (aria-busy on composer root)
-    const root = p.locator(SELECTORS.composerRoot).first()
+    let root = p.locator(SELECTORS.composerRoot).first()
+    let stuckBusy = false
     try {
       await root.waitFor({ state: 'visible', timeout: 10000 })
       const start = Date.now()
+      let busy = null
       while (Date.now() - start < 15000) {
-        const busy = await root.getAttribute('aria-busy')
+        busy = await root.getAttribute('aria-busy')
         if (busy !== 'true') break
         await sleep(250)
       }
+      // 2026-12-09 (Dex outage): a visible composer can still be wedged with
+      // aria-busy stuck at 'true', so reload once and re-check visibility and
+      // busy state instead of proceeding into guaranteed timeouts.
+      stuckBusy = (busy === 'true')
     } catch {
       /* composer root optional */
+    }
+    if (stuckBusy) {
+      try { await p.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
+      // intentional: like the Dec 8 path above, a failed re-wait propagates
+      await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
+      root = p.locator(SELECTORS.composerRoot).first()
+      let busyAfterReload = null
+      try {
+        await root.waitFor({ state: 'visible', timeout: 10000 })
+        const start2 = Date.now()
+        while (Date.now() - start2 < 15000) {
+          busyAfterReload = await root.getAttribute('aria-busy')
+          if (busyAfterReload !== 'true') break
+          await sleep(250)
+        }
+      } catch {
+        /* composer root optional */
+      }
+      // r4: without this the function returns success into a still-wedged
+      // composer and the send types into a dead editor. The throw sits
+      // OUTSIDE the try above on purpose: the catch swallows composer
+      // errors, so a throw inside it would never escape.
+      if (busyAfterReload === 'true') throw new Error('composer still busy (aria-busy stuck at true) after reload — refusing to send into a wedged composer')
     }
   }
 
@@ -666,6 +704,15 @@ class MuseDriver {
    */
   async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat } = {}) {
     const sent = await this._send(prompt, { newThread, files, chat })
+    // r4: _send returning sent:false means the prompt never left the
+    // composer — waiting ~60 s for a reply that was never sent wastes a
+    // turn. Fail fast, but only when the composer still holds the text
+    // (proof it never went out); an empty composer means the send
+    // probably landed and the confirmation window just missed it.
+    if (!sent.sent) {
+      const leftover = (await this.composerText().catch(() => '')).trim()
+      if (leftover) throw new Error('prompt did not leave the composer — refusing to wait for a reply that was never sent')
+    }
     return this._waitForReply({ timeoutMs, onDelta, before: sent.before, t0: sent.t0 })
   }
 
@@ -683,7 +730,19 @@ class MuseDriver {
     if (newThread) await this._newChat()
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
-    await this.waitForComposer()
+    try {
+      await this.waitForComposer()
+    } catch (e) {
+      // 2026-12-08 (Dex outage): a logged-out session never renders a
+      // composer, so without this the failure always presents as a bare
+      // 90 s timeout and the real cause stays hidden. Probe auth and say
+      // so plainly when the session is definitively logged out.
+      const auth = await this.checkAuth().catch(() => null)
+      if (auth && auth.status !== 0 && !auth.ok) {
+        throw new Error('Muse session is not logged in (auth check failed) - re-authentication needed before turns can run')
+      }
+      throw e
+    }
 
     // Cold-start readiness gate (2026-11-30): a visible composer is not
     // proof of a live session — on an expired login the page shows a
@@ -880,7 +939,7 @@ class MuseDriver {
     // user message. If it never appears, fail closed — do not return
     // whatever old assistant message happens to be last.
     //
-    // 2026-11-30 (16:22 UTC): this check failed on a cold browser
+    // 2026-11-30 (Quinn, 16:22 UTC): this check failed on a cold browser
     // with a heavy thread (556 messages) even though the prompt HAD
     // landed and Muse answered it — the new user message had not mounted
     // in the virtualised transcript (~40-message window) within the old
@@ -1923,7 +1982,7 @@ class MuseDriver {
         // ("Telegram 14h" -> "Telegram"); _listChats re-cleans every row
         // with cleanThreadTitle on the Node side too, so a drift here can
         // never leak a time-suffixed title to callers.
-        const title = (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').replace(/\s*Unread updates\s*$/i, '').replace(/(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i, '').trim()
+        const title = (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').replace(/\s*Unread updates\s*$/i, '').replace(/(?:^|\s+)(?:just now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?|\d{1,2}:\d{2}\s*(?:[AP]M)?)\s*$/i, '').trim()
         // Best-effort stable identity. url is the row's link when the DOM
         // exposes one; id is a thread id only when one is OBSERVED in the
         // DOM (a data-* attribute or a /thread/<uuid> link) — never assumed.
@@ -2034,7 +2093,18 @@ class MuseDriver {
         // runs against the sidebar rows, which may not have rendered
         // yet on a fresh page load.
         await p.locator(SELECTORS.threadRow).first().waitFor({ state: 'attached', timeout: 15000 }).catch(() => {})
-        const row = p.locator(SELECTORS.threadRow, { hasText: s }).first()
+        // r4: hasText is a substring match, so "Project Alpha" also
+        // matches "Project Alpha - Tasks" and .first() can open the
+        // wrong thread. Prefer an exact cleaned-title match from
+        // _readThreadRows; fall back to the substring match below.
+        let row = null
+        try {
+          const rows = await this._readThreadRows(p)
+          const want = cleanThreadTitle(s)
+          const hit = rows.find((c) => cleanThreadTitle(c.title) === want)
+          if (hit) row = p.locator(SELECTORS.threadRow).nth(hit.index)
+        } catch {}
+        if (!row) row = p.locator(SELECTORS.threadRow, { hasText: s }).first()
         if (!(await row.count())) {
           // Stale-target heal (title bug, 2026-12-01): a target persisted
           // while titles carried a volatile relative time ("Telegram
@@ -2061,6 +2131,52 @@ class MuseDriver {
       }
     }
     await this._waitForThreadSwitch(p, switched)
+    // Chat-switch fix (2026-12-09): the readiness gate above can only
+    // delay, never fail — a click that never landed used to fall through
+    // to waitForComposer + readChat on the PREVIOUS thread, silently
+    // returning the wrong chat's messages (seen live: "Master Muse"
+    // returned Main chat). Verify the switch actually happened; retry
+    // the click once, then throw instead of reading the wrong thread.
+    // Poll, don't snapshot: the click can land while the sidebar is
+    // still settling (rows re-render, aria flips late), so a single
+    // read right after the gate can miss a switch that is in fact
+    // happening. Exceptions while navigating count as "not yet".
+    const verifySwitch = async (budgetMs = 4000) => {
+      const deadline = Date.now() + budgetMs
+      while (Date.now() < deadline) {
+        try {
+          const rows = await this._readThreadRows(p)
+          const active = rows.find((c) => c.active)
+          if (typeof target === 'string') {
+            const want = cleanThreadTitle(target)
+            if (active && cleanThreadTitle(active.title) === want) return true
+            const st = String(target).trim()
+            if ((/^https?:\/\//i.test(st) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(st)) && p.url() !== beforeUrl) return true
+          } else if (typeof target === 'number') {
+            if (active && active.index === target) return true
+          } else return true
+        } catch {}
+        await sleep(150)
+      }
+      return false
+    }
+    if (!(await verifySwitch())) {
+      try {
+        if (typeof target === 'string') {
+          const st = String(target).trim()
+          if (!/^https?:\/\//i.test(st) && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(st)) {
+            const rows2 = await this._readThreadRows(p)
+            const hit2 = rows2.find((c) => cleanThreadTitle(c.title) === cleanThreadTitle(target))
+            if (hit2) {
+              const row2 = p.locator(SELECTORS.threadRow).nth(hit2.index)
+              await row2.click()
+              await this._waitForThreadSwitch(p, rowActive(row2))
+            }
+          }
+        }
+      } catch {}
+      if (!(await verifySwitch())) throw new Error(`chat switch did not confirm for "${target}"`)
+    }
     await this.waitForComposer()
     // Same baseline reset as _newChat: the thread changed, so the old
     // delta count and prompt digests no longer describe this transcript.
@@ -2489,7 +2605,7 @@ class MuseDriver {
     this._pending = null
     this._lastDeltaCount = 0
     // NOTE: _sentPromptDigests is deliberately NOT cleared here.
-    // 2026-11-30 (16:22 UTC): the idle close at 16:33 wiped the
+    // 2026-11-30 (Quinn, 16:22 UTC): the idle close at 16:33 wiped the
     // digests, so when the reply to the 16:22 prompt rendered at 16:35
     // the relay attributed it browser-origin and skipped it — the real
     // answer was lost. Digests are cleared on thread change instead
