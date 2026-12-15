@@ -1,0 +1,6 @@
+[Unit]
+Description=Native intake watchdog (one check cycle)
+After=network.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/native_watchdog.py --config /path/to/native-watchdog.json

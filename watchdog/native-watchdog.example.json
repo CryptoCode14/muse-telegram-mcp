@@ -1,0 +1,24 @@
+{
+  "bots": [
+    {
+      "name": "example-bot",
+      "enabled": true,
+      "status_file": "/path/to/status.json",
+      "shim_health_url": ""
+    }
+  ],
+  "state_file": "/path/to/watchdog_state.json",
+  "log_file": "/path/to/watchdog.log",
+  "fails_to_restart": 2,
+  "cooldown_s": 1800,
+  "max_restarts_per_incident": 2,
+  "verify_timeout_s": 240,
+  "escalate_to": "operator",
+  "a2a": {
+    "client": "/path/to/a2a_client_v3.py",
+    "url": "https://a2a.example",
+    "key_file": "/path/to/key",
+    "secret_file": "/path/to/secret",
+    "trust_key_file": "/path/to/trust-key"
+  }
+}
