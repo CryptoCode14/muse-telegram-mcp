@@ -170,15 +170,12 @@ _MENTION_NAMES_LOWER = {n.lower() for n in _MENTION_NAMES}
 # "@Example" (no autocomplete, no mention entity) still wakes the bot.
 # Lookarounds: (?<![A-Za-z0-9_/.]) stops emails/URLs matching;
 #              (?![A-Za-z0-9_]) stops "@ExampleBot2" matching "@ExampleBot".
-MENTION_ME_RE = (
-    re.compile(
-        r"(?<![A-Za-z0-9_/.])@(?:"
-        + "|".join(re.escape(n) for n in _MENTION_NAMES)
-        + r")(?![A-Za-z0-9_])",
-        re.IGNORECASE,
-    )
-    if _MENTION_NAMES
-    else re.compile(r"(?!x)x")  # nothing configured -> never matches
+# @everyone/@all wake every bot in the group, exactly like an individual
+# @mention, and are stripped from the text by the same sub() path.
+_MENTION_ALTS = ["everyone", "all"] + [re.escape(n) for n in _MENTION_NAMES]
+MENTION_ME_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])@(?:" + "|".join(_MENTION_ALTS) + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
 
 
