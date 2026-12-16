@@ -298,14 +298,12 @@ def _default_restart(bot: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     units = [u for u in (muse, daemon) if u]
     if not units:
         return False
-    # The watchdog normally runs as a non-root service user; a plain
-    # `systemctl restart` is then denied by polkit (interactive auth),
-    # which silently wedged recovery on 2026-12-16. Use non-interactive
-    # sudo (config: restart_use_sudo, default on unless already root)
-    # and report the real return code — never claim a restart that the
-    # OS refused.
-    _sudo = cfg.get("restart_use_sudo")
-    use_sudo = (os.geteuid() != 0) if _sudo is None else bool(_sudo)
+    # Least privilege by default: plain systemctl restart, authorized
+    # by a polkit rule granting this user verb restart on exactly the
+    # guarded units (see browser-mcp-watchdog.polkit.rules.example).
+    # restart_use_sudo=true is an explicit opt-in fallback only; it must
+    # be a real JSON boolean. Always report the real return code.
+    use_sudo = cfg.get("restart_use_sudo") is True
     cmd = (["sudo", "-n"] if use_sudo else []) + ["systemctl", "restart"] + units
     try:
         r = subprocess.run(cmd, check=False, timeout=30)

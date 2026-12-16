@@ -317,6 +317,25 @@ class WedgeGuardRestart(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(calls[0][:3], ["sudo", "-n", "systemctl"])
 
+    def test_default_restart_no_sudo_polkit_path(self):
+        # Default (and explicit false): plain systemctl restart, relying
+        # on the polkit allowlist rule, never sudo.
+        for cfg in ({}, {"restart_use_sudo": False}, {"restart_use_sudo": "false"}):
+            calls = []
+            class R:
+                returncode = 0
+            orig = w.subprocess.run
+            w.subprocess.run = lambda cmd, **kw: (calls.append(cmd), R())[1]
+            try:
+                ok = w._default_restart(
+                    {"muse_service": "muse-mcp@example-bot.service",
+                     "daemon_service": "telegram-daemon@example-bot.service"}, cfg)
+            finally:
+                w.subprocess.run = orig
+            self.assertTrue(ok)
+            self.assertEqual(calls[0][:2], ["systemctl", "restart"])
+            self.assertNotIn("sudo", calls[0])
+
     def test_failed_restart_command_short_cooldown_and_escalates(self):
         cfg = dict(CFG, dry_run=False, bots=[{"name": "example-bot"}],
                    state_file=None, history_file="", escalation_file="")
