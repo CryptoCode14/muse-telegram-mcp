@@ -298,9 +298,31 @@ def _default_restart(bot: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     units = [u for u in (muse, daemon) if u]
     if not units:
         return False
+    # The watchdog normally runs as a non-root service user; a plain
+    # `systemctl restart` is then denied by polkit (interactive auth),
+    # which silently wedged recovery on 2026-12-16. Use non-interactive
+    # sudo (config: restart_use_sudo, default on unless already root)
+    # and report the real return code — never claim a restart that the
+    # OS refused.
+    _sudo = cfg.get("restart_use_sudo")
+    use_sudo = (os.geteuid() != 0) if _sudo is None else bool(_sudo)
+    cmd = (["sudo", "-n"] if use_sudo else []) + ["systemctl", "restart"] + units
     try:
-        subprocess.run(["systemctl", "restart"] + units, check=False, timeout=30)
-        return True
+        r = subprocess.run(cmd, check=False, timeout=30)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _run_escalation_command(cfg: Dict[str, Any], bot: str, reason: str) -> bool:
+    """Optional operator ping on escalation: cfg escalation_command is an
+    argv list; {bot}/{reason} are substituted. No shell. Best-effort."""
+    cmd = cfg.get("escalation_command")
+    if not isinstance(cmd, list) or not cmd:
+        return False
+    argv = [str(a).replace("{bot}", bot).replace("{reason}", reason) for a in cmd]
+    try:
+        return subprocess.run(argv, check=False, timeout=30).returncode == 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -407,6 +429,7 @@ def run_once(
                     restarted = _call_fetch(restart_fn, bot, cfg)
                     result["restart_attempted"] = restarted
                     verified = False
+                    t = now
                     if restarted:
                         deadline = now + verify_timeout_s
                         t = now
@@ -429,16 +452,27 @@ def run_once(
                         result["recovered"] = True
                     else:
                         restarts_this_incident += 1
-                        cooldown_until = t + cooldown_s
+                        # A restart command the OS refused never happened:
+                        # retry on the next cycle (short cooldown), not
+                        # after the full post-restart cooldown, and
+                        # escalate at once so a human hears about it.
+                        command_failed = not restarted
+                        cooldown_until = t + (
+                            float(cfg.get("restart_failed_cooldown_s", 60))
+                            if command_failed else cooldown_s)
                         result["recovered"] = False
-                        if restarts_this_incident >= max_failed_restarts and not escalated:
+                        if (command_failed or
+                                restarts_this_incident >= max_failed_restarts) and not escalated:
                             escalated = True
+                            reason = ("restart_command_failed" if command_failed
+                                      else "max_failed_restarts")
                             if escalation_file:
                                 _append_jsonl(escalation_file, {
                                     "ts": t, "bot": name, "action": "escalate",
-                                    "reason": "max_failed_restarts",
+                                    "reason": reason,
                                     "restarts_this_incident": restarts_this_incident,
                                 })
+                            _run_escalation_command(cfg, name, reason)
                             action = "escalate"
                             result["escalated"] = True
                 elif real_action == "escalate":
@@ -448,6 +482,7 @@ def run_once(
                             "reason": decision.get("reason", "escalate"),
                             "consecutive_failures": consecutive_failures,
                         })
+                    _run_escalation_command(cfg, name, decision.get("reason", "escalate"))
                     result["escalated"] = True
             else:
                 result["would_action"] = real_action
